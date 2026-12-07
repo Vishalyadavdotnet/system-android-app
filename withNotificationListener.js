@@ -103,12 +103,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
 
 object SyncHelper {
     private const val TAG = "SRAAS_SYNC"
     private const val DEFAULT_WEBHOOK_URL = "https://system-task-b6ra.onrender.com/api/webhooks/whatsapp/sync"
     private const val DEFAULT_API_KEY = "SRAAS_SECRET_WEBHOOK_KEY_123"
     private const val DEFAULT_ORG_SLUG = "new-startup"
+    private const val DEDUP_WINDOW_MS = 120_000L
+    private val syncExecutor = Executors.newSingleThreadExecutor()
 
     fun resolveWebhookUrl(context: Context): String {
         val prefs = context.getSharedPreferences("sraas_settings", 0)
@@ -128,19 +131,24 @@ object SyncHelper {
         return if (raw.isNotEmpty()) raw else DEFAULT_ORG_SLUG
     }
 
-    fun isDuplicate(context: Context, chat: String, sender: String, message: String, checkWindow: Int = 30): Boolean {
+    fun isDuplicate(context: Context, chat: String, sender: String, message: String, checkWindow: Int = 40): Boolean {
         try {
             val prefs = context.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
             val arr = try { JSONArray(existing) } catch (e: Exception) { return false }
             val len = arr.length()
             val start = maxOf(0, len - checkWindow)
+            val now = System.currentTimeMillis()
+            val normChat = chat.trim()
+            val normMsg = message.trim()
             for (i in start until len) {
                 val obj = arr.getJSONObject(i)
-                if (obj.optString("chat") == chat &&
-                    obj.optString("sender") == sender &&
-                    obj.optString("message") == message) {
-                    return true
+                if (obj.optString("chat").trim().equals(normChat, ignoreCase = true) &&
+                    obj.optString("message").trim() == normMsg) {
+                    val prevTime = obj.optLong("time", 0L)
+                    if (prevTime == 0L || kotlin.math.abs(now - prevTime) <= DEDUP_WINDOW_MS || obj.optString("sender") == sender) {
+                        return true
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -149,6 +157,7 @@ object SyncHelper {
         return false
     }
 
+    @Synchronized
     fun saveMessage(
         context: Context,
         chat: String,
@@ -157,7 +166,11 @@ object SyncHelper {
         isOutgoing: Boolean = false,
         replyToContent: String? = null
     ) {
-        if (isDuplicate(context, chat, sender, message)) return
+        val cleanChat = chat.trim()
+        val cleanSender = sender.trim()
+        val cleanMsg = message.trim()
+        if (cleanMsg.isEmpty()) return
+        if (isDuplicate(context, cleanChat, cleanSender, cleanMsg)) return
         val appCtx = context.applicationContext
         val now = System.currentTimeMillis()
         try {
@@ -165,19 +178,19 @@ object SyncHelper {
             val existing = prefs.getString("messages", "[]") ?: "[]"
             val arr = try { JSONArray(existing) } catch (e: Exception) { JSONArray() }
             val obj = JSONObject()
-            obj.put("chat", chat)
-            obj.put("sender", sender)
-            obj.put("message", message)
+            obj.put("chat", cleanChat)
+            obj.put("sender", cleanSender)
+            obj.put("message", cleanMsg)
             obj.put("time", now)
             obj.put("is_outgoing", isOutgoing)
             if (!replyToContent.isNullOrBlank()) {
-                obj.put("reply_to_content", replyToContent)
+                obj.put("reply_to_content", replyToContent.trim())
             }
             arr.put(obj)
             while (arr.length() > 500) arr.remove(0)
             prefs.edit().putString("messages", arr.toString()).apply()
 
-            syncSingleMessage(appCtx, chat, sender, message, now, isOutgoing, replyToContent)
+            syncSingleMessage(appCtx, cleanChat, cleanSender, cleanMsg, now, isOutgoing, replyToContent)
         } catch (e: Exception) {
             Log.e(TAG, "saveMessage failed", e)
         }
@@ -192,7 +205,7 @@ object SyncHelper {
         isOutgoing: Boolean,
         replyToContent: String?
     ) {
-        Thread {
+        syncExecutor.execute {
             try {
                 val apiUrl = resolveWebhookUrl(context)
                 val orgSlug = resolveOrgSlug(context)
@@ -233,7 +246,7 @@ object SyncHelper {
             } catch (e: Exception) {
                 Log.e(TAG, "Webhook sync failed", e)
             }
-        }.start()
+        }
     }
 }
 `
@@ -395,8 +408,15 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     private fun extractMessages(node: AccessibilityNodeInfo, chatName: String, screenWidth: Int) {
+        val viewId = node.viewIdResourceName ?: ""
+        if (viewId == "com.whatsapp:id/quoted_message_holder" ||
+            viewId == "com.whatsapp:id/quoted_text" ||
+            viewId == "com.whatsapp:id/quoted_title") {
+            return
+        }
+
         val className = node.className?.toString()
-        
+
         if (className == "android.widget.TextView") {
             val text = node.text?.toString()?.trim() ?: ""
             if (text.isNotEmpty() && text != chatName && isValidMessage(text)) {
@@ -410,24 +430,30 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 // Detect reply pattern: "Name replied to Name. OriginalText. ReplyText, timestamp"
                 val replyPattern = Regex("^(.+?)\\\\s+replied to\\\\s+.+?\\\\.\\\\s*(.+?)\\\\.\\\\s*(.+?),\\\\s*\\\\d{1,2}:\\\\d{2}")
                 val replyMatch = replyPattern.find(desc)
-                
+                val isOutBubble = desc.startsWith("You:") || isOutgoingMessage(node, screenWidth)
+
                 if (replyMatch != null) {
                     val replySender = replyMatch.groupValues[1].trim()
                     val originalText = replyMatch.groupValues[2].trim()
                     val replyText = replyMatch.groupValues[3].trim()
-                    val isOut = replySender == "You"
+                    val isOut = replySender == "You" || isOutBubble
+                    val finalSender = if (isOut) "You" else replySender
                     if (replyText.isNotEmpty() && isValidMessage(replyText)) {
-                        SyncHelper.saveMessage(applicationContext, chatName, replySender, replyText, isOut, originalText)
+                        SyncHelper.saveMessage(applicationContext, chatName, finalSender, replyText, isOut, originalText)
+                        return
                     }
                 } else if (desc.startsWith("You:")) {
-                    val msg = desc.substring(4).substringBeforeLast(",").trim()
+                    val msg = cleanDescMessage(desc.substring(4))
                     if (msg.isNotEmpty() && msg != chatName && isValidMessage(msg)) {
                         SyncHelper.saveMessage(applicationContext, chatName, "You", msg, true)
+                        return
                     }
-                } else if (!desc.contains("unread")) {
-                    val msg = desc.substringBeforeLast(",").trim()
+                } else if (!desc.contains("unread", ignoreCase = true)) {
+                    val msg = cleanDescMessage(desc)
                     if (msg.isNotEmpty() && msg != chatName && isValidMessage(msg)) {
-                        SyncHelper.saveMessage(applicationContext, chatName, chatName, msg, false)
+                        val sender = if (isOutBubble) "You" else chatName
+                        SyncHelper.saveMessage(applicationContext, chatName, sender, msg, isOutBubble)
+                        return
                     }
                 }
             }
@@ -440,12 +466,22 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun cleanDescMessage(raw: String): String {
+        var cleaned = raw.trim()
+        // Strip trailing delivery status & timestamp e.g. ", 5:29 pm, Delivered" or ", 17:29"
+        cleaned = cleaned.replace(Regex(",\\\\s*(Read|Delivered|Sent|Pending|Seen)$", RegexOption.IGNORE_CASE), "")
+        cleaned = cleaned.replace(Regex(",\\\\s*\\\\d{1,2}:\\\\d{2}(\\\\s*(am|pm))?$", RegexOption.IGNORE_CASE), "")
+        return cleaned.trim()
+    }
+
     private fun isValidMessage(text: String): Boolean {
-        if (uiStrings.contains(text)) return false
-        if (isFullTimestamp(text)) return false
-        if (isDate(text)) return false
+        val trimmed = text.trim()
+        if (uiStrings.contains(trimmed)) return false
+        if (trimmed.matches(Regex("^\\\\d+\\\\s+unread\\\\s+messages?$", RegexOption.IGNORE_CASE))) return false
+        if (isFullTimestamp(trimmed)) return false
+        if (isDate(trimmed)) return false
         for (p in junkPatterns) {
-            if (text.contains(p, ignoreCase = true)) return false
+            if (trimmed.contains(p, ignoreCase = true)) return false
         }
         return true
     }
@@ -697,7 +733,7 @@ class MessageStorePackage : ReactPackage {
             );
 
             contents = contents.replace(
-                /(release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+                /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
                 '$1signingConfig signingConfigs.release'
             );
             config.modResults.contents = contents;
