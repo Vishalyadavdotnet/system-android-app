@@ -569,7 +569,6 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 }
 
                 // 4. Extract message content cleanly
-                val desc = row.contentDescription?.toString()?.trim() ?: ""
                 var replyToContent: String? = null
                 if (desc.isNotEmpty()) {
                     val replyPattern = Regex("^(.+?)\\\\s+replied to\\\\s+.+?\\\\.\\\\s*(.+?)\\\\.\\\\s*(.+?),\\\\s*\\\\d{1,2}:\\\\d{2}")
