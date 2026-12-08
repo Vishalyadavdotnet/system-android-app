@@ -447,24 +447,47 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     }
 
     private fun extractChatRows(listNode: AccessibilityNodeInfo, chatName: String) {
-        var currentDayStartMs = startOfTodayMs()
-        var sawDateHeader = false
+        val childCount = listNode.childCount
+        if (childCount <= 0) return
 
-        for (i in 0 until listNode.childCount) {
+        // Pass 1: Collect each row's texts and any inline date header ("27 November 2026", "Today", etc.)
+        val rowInfos = ArrayList<Pair<AccessibilityNodeInfo, List<TextNodeInfo>>>(childCount)
+        val rowDates = arrayOfNulls<Long>(childCount)
+        for (i in 0 until childCount) {
             val row = listNode.getChild(i) ?: continue
-            try {
-                val textNodes = mutableListOf<TextNodeInfo>()
-                collectTextNodes(row, textNodes)
-                val rowTexts = textNodes.map { it.text }
+            val textNodes = mutableListOf<TextNodeInfo>()
+            collectTextNodes(row, textNodes)
+            val foundDate = textNodes.firstNotNullOfOrNull { parseDateHeaderMs(it.text) }
+            rowDates[rowInfos.size] = foundDate
+            rowInfos.add(Pair(row, textNodes))
+        }
 
-                // 1. Check if this row is a date header (Today, Yesterday, Friday, 23 November 2026, etc.)
-                if (rowTexts.size == 1) {
-                    val parsedDay = parseDateHeaderMs(rowTexts[0])
-                    if (parsedDay != null) {
-                        currentDayStartMs = parsedDay
-                        sawDateHeader = true
-                        continue
-                    }
+        // Determine initial day for rows appearing ABOVE the first visible date header:
+        // if the first visible date header is e.g. 27 Nov, rows above it are at least 1 day earlier (26 Nov)
+        val firstVisibleDate = rowDates.firstOrNull { it != null }
+        var currentDayStartMs = if (firstVisibleDate != null) {
+            val c = java.util.Calendar.getInstance()
+            c.timeInMillis = firstVisibleDate
+            c.add(java.util.Calendar.DAY_OF_YEAR, -1)
+            c.timeInMillis
+        } else {
+            startOfTodayMs()
+        }
+        var sawDateHeader = firstVisibleDate != null
+
+        for (idx in rowInfos.indices) {
+            val (row, textNodes) = rowInfos[idx]
+            try {
+                val inlineDate = rowDates[idx]
+                if (inlineDate != null) {
+                    currentDayStartMs = inlineDate
+                    sawDateHeader = true
+                }
+
+                val rowTexts = textNodes.map { it.text }
+                // Pure standalone date-header row
+                if (rowTexts.size == 1 && inlineDate != null) {
+                    continue
                 }
 
                 // 2. Skip call log rows / unread banners
@@ -476,8 +499,9 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     continue
                 }
 
-                // 3. Extract the row's real WhatsApp timestamp (e.g. "7:54 am" or "19:45")
-                val msgTimeMs = extractRowTimestampMs(row, textNodes, currentDayStartMs, sawDateHeader) ?: continue
+                // 3. Extract the row's real WhatsApp timestamp + monotonic ms offset for same-minute order
+                val baseMsgTimeMs = extractRowTimestampMs(row, textNodes, currentDayStartMs, sawDateHeader) ?: continue
+                val msgTimeMs = baseMsgTimeMs + idx
 
                 // 4. Extract message content cleanly
                 val desc = row.contentDescription?.toString()?.trim() ?: ""
@@ -494,13 +518,16 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     ?: findNodeById(row, "com.whatsapp:id/caption")
                 val docNode = if (msgNode == null) findNodeById(row, "com.whatsapp:id/document_title") else null
 
-                val validTextNodes = textNodes.filter { it.text != chatName && isValidMessage(it.text) }
+                val validTextNodes = textNodes.filter {
+                    it.text != chatName &&
+                        parseDateHeaderMs(it.text) == null &&
+                        isValidMessage(it.text)
+                }
 
                 val msgText: String? = when {
                     msgNode != null && !msgNode.text.isNullOrBlank() -> msgNode.text.toString().trim()
                     docNode != null && !docNode.text.isNullOrBlank() -> "📄 " + docNode.text.toString().trim()
                     validTextNodes.isNotEmpty() -> {
-                        // In quoted reply bubbles, quoted text comes first and the actual reply is the last valid TextView
                         if (replyToContent == null && validTextNodes.size >= 2) {
                             replyToContent = validTextNodes[validTextNodes.size - 2].text
                         }

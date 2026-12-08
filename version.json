@@ -1,6 +1,6 @@
 {
-  "versionCode": 5,
-  "versionName": "1.0.4",
+  "versionCode": 6,
+  "versionName": "1.0.5",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Fix contact name detection and incoming/outgoing alignment on WhatsApp versions without resource IDs"
+  "changelog": "Detect inline WhatsApp date dividers inside message rows and preserve exact chronological order across days"
 }
