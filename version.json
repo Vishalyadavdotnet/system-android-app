@@ -1,6 +1,6 @@
 {
-  "versionCode": 2,
-  "versionName": "1.0.1",
+  "versionCode": 3,
+  "versionName": "1.0.2",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Fixed duplicate incoming/outgoing message sync, sequential webhook queue, and unread banner filtering"
+  "changelog": "Extract real WhatsApp message timestamps & dates, filter call/PDF/status UI fragments, and preserve chronological order"
 }

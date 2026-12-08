@@ -131,14 +131,13 @@ object SyncHelper {
         return if (raw.isNotEmpty()) raw else DEFAULT_ORG_SLUG
     }
 
-    fun isDuplicate(context: Context, chat: String, sender: String, message: String, checkWindow: Int = 40): Boolean {
+    fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis(), checkWindow: Int = 80): Boolean {
         try {
             val prefs = context.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
             val arr = try { JSONArray(existing) } catch (e: Exception) { return false }
             val len = arr.length()
             val start = maxOf(0, len - checkWindow)
-            val now = System.currentTimeMillis()
             val normChat = chat.trim()
             val normMsg = message.trim()
             for (i in start until len) {
@@ -146,7 +145,7 @@ object SyncHelper {
                 if (obj.optString("chat").trim().equals(normChat, ignoreCase = true) &&
                     obj.optString("message").trim() == normMsg) {
                     val prevTime = obj.optLong("time", 0L)
-                    if (prevTime == 0L || kotlin.math.abs(now - prevTime) <= DEDUP_WINDOW_MS || obj.optString("sender") == sender) {
+                    if (prevTime == 0L || kotlin.math.abs(msgTimeMs - prevTime) <= DEDUP_WINDOW_MS) {
                         return true
                     }
                 }
@@ -164,15 +163,16 @@ object SyncHelper {
         sender: String,
         message: String,
         isOutgoing: Boolean = false,
-        replyToContent: String? = null
+        replyToContent: String? = null,
+        timeOverrideMs: Long? = null
     ) {
         val cleanChat = chat.trim()
         val cleanSender = sender.trim()
         val cleanMsg = message.trim()
         if (cleanMsg.isEmpty()) return
-        if (isDuplicate(context, cleanChat, cleanSender, cleanMsg)) return
+        val msgTime = timeOverrideMs ?: System.currentTimeMillis()
+        if (isDuplicate(context, cleanChat, cleanSender, cleanMsg, msgTime)) return
         val appCtx = context.applicationContext
-        val now = System.currentTimeMillis()
         try {
             val prefs = appCtx.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
@@ -181,7 +181,7 @@ object SyncHelper {
             obj.put("chat", cleanChat)
             obj.put("sender", cleanSender)
             obj.put("message", cleanMsg)
-            obj.put("time", now)
+            obj.put("time", msgTime)
             obj.put("is_outgoing", isOutgoing)
             if (!replyToContent.isNullOrBlank()) {
                 obj.put("reply_to_content", replyToContent.trim())
@@ -190,7 +190,7 @@ object SyncHelper {
             while (arr.length() > 500) arr.remove(0)
             prefs.edit().putString("messages", arr.toString()).apply()
 
-            syncSingleMessage(appCtx, cleanChat, cleanSender, cleanMsg, now, isOutgoing, replyToContent)
+            syncSingleMessage(appCtx, cleanChat, cleanSender, cleanMsg, msgTime, isOutgoing, replyToContent)
         } catch (e: Exception) {
             Log.e(TAG, "saveMessage failed", e)
         }
@@ -269,6 +269,7 @@ class NotificationService : NotificationListenerService() {
             val extras = sbn.notification?.extras ?: return
             val title = extras.getString("android.title") ?: "Unknown"
             val text = extras.getCharSequence("android.text")?.toString() ?: ""
+            val postTime = if (sbn.postTime > 0L) sbn.postTime else System.currentTimeMillis()
 
             val msgs = extras.getParcelableArray("android.messages")
             if (msgs != null && msgs.isNotEmpty()) {
@@ -281,7 +282,7 @@ class NotificationService : NotificationListenerService() {
                             rawSender.equals("Me", ignoreCase = true)
                         val sender = if (isOut) "You" else (rawSender ?: title)
                         if (msgText.isNotEmpty()) {
-                            SyncHelper.saveMessage(applicationContext, title, sender, msgText, isOut)
+                            SyncHelper.saveMessage(applicationContext, title, sender, msgText, isOut, null, postTime)
                         }
                     }
                 }
@@ -291,11 +292,11 @@ class NotificationService : NotificationListenerService() {
                     for (l in lines) {
                         val lineText = l.toString()
                         if (lineText.isNotEmpty()) {
-                            SyncHelper.saveMessage(applicationContext, title, title, lineText, false)
+                            SyncHelper.saveMessage(applicationContext, title, title, lineText, false, null, postTime)
                         }
                     }
                 } else if (text.isNotEmpty()) {
-                    SyncHelper.saveMessage(applicationContext, title, title, text, false)
+                    SyncHelper.saveMessage(applicationContext, title, title, text, false, null, postTime)
                 }
             }
         } catch (e: Exception) {
@@ -318,7 +319,21 @@ import android.util.Log
 
 class WhatsAppAccessibilityService : AccessibilityService() {
     private val junkPatterns = listOf("Photo,", "Video,", "Audio,", "GIF,", "Sticker,", "Document,", "Contact card", "Location", "date ")
-    private val uiStrings = setOf("Type a message", "Message", "Voice message", "Search", "Online", "typing...", "Calls", "Chats", "Updates", "Communities", "Navigate up", "Attach", "Camera", "Payment")
+    private val uiStrings = setOf(
+        "Type a message", "Message", "Voice message", "Search", "Online", "typing...",
+        "Calls", "Chats", "Updates", "Communities", "Navigate up", "Attach", "Camera",
+        "Payment", "Status", "You", "•", "Video call", "Voice call", "Missed voice call",
+        "Missed video call", "PDF"
+    )
+    private val weekdayNames = mapOf(
+        "sunday" to java.util.Calendar.SUNDAY,
+        "monday" to java.util.Calendar.MONDAY,
+        "tuesday" to java.util.Calendar.TUESDAY,
+        "wednesday" to java.util.Calendar.WEDNESDAY,
+        "thursday" to java.util.Calendar.THURSDAY,
+        "friday" to java.util.Calendar.FRIDAY,
+        "saturday" to java.util.Calendar.SATURDAY
+    )
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
@@ -326,52 +341,223 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
         try {
             val root = rootInActiveWindow ?: return
-            
-            // 1. Verify we are inside a chat by finding a non-search EditText
+
             if (!isChatInput(root)) {
                 root.recycle()
                 return
             }
 
-            // 2. Get chat name (try ID first, then fallback)
             var chatName = "Unknown"
             val contactNode = findNodeById(root, "com.whatsapp:id/conversation_contact_name")
             if (contactNode != null && !contactNode.text.isNullOrEmpty()) {
-                chatName = contactNode.text.toString()
-            } else {
-                val texts = mutableListOf<String>()
-                extractAllTexts(root, texts)
-                for (t in texts) {
-                    val trimmed = t.trim()
-                    if (trimmed.isNotEmpty() && isValidMessage(trimmed)) {
-                        chatName = trimmed
-                        break
-                    }
-                }
+                chatName = contactNode.text.toString().trim()
             }
 
-            // Get screen width for outgoing heuristic
             val rootRect = android.graphics.Rect()
             root.getBoundsInScreen(rootRect)
             val screenWidth = rootRect.width()
 
-            // 3. Extract messages
-            extractMessages(root, chatName, screenWidth)
+            // Only scan inside the chat message list so toolbar ("last seen...", "Status", "•") is excluded
+            val listNode = findMessageListContainer(root)
+            if (listNode != null) {
+                extractChatRows(listNode, chatName, screenWidth)
+                if (listNode !== root) listNode.recycle()
+            }
 
             root.recycle()
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+            Log.e("SRAAS_ACC", "Accessibility error", e)
+        }
     }
 
-    private fun extractAllTexts(node: AccessibilityNodeInfo, list: MutableList<String>) {
-        if (node.className?.toString() == "android.widget.TextView") {
-            val text = node.text?.toString() ?: ""
-            if (text.isNotEmpty()) list.add(text)
+    private fun findMessageListContainer(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val id = node.viewIdResourceName ?: ""
+        val cls = node.className?.toString() ?: ""
+        if (id == "android:id/list" || cls == "android.widget.ListView" || cls == "androidx.recyclerview.widget.RecyclerView") {
+            return node
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            extractAllTexts(child, list)
+            val found = findMessageListContainer(child)
+            if (found != null) {
+                if (found !== child) child.recycle()
+                return found
+            }
             child.recycle()
         }
+        return null
+    }
+
+    private fun extractChatRows(listNode: AccessibilityNodeInfo, chatName: String, screenWidth: Int) {
+        var currentDayStartMs = startOfTodayMs()
+        var sawDateHeader = false
+
+        for (i in 0 until listNode.childCount) {
+            val row = listNode.getChild(i) ?: continue
+            try {
+                // 1. Check if this row is a date header (Today, Yesterday, Friday, etc.)
+                val rowTexts = mutableListOf<String>()
+                collectTexts(row, rowTexts)
+                if (rowTexts.size == 1) {
+                    val parsedDay = parseDateHeaderMs(rowTexts[0])
+                    if (parsedDay != null) {
+                        currentDayStartMs = parsedDay
+                        sawDateHeader = true
+                        continue
+                    }
+                }
+
+                // 2. Skip call log rows / unread banners
+                if (rowTexts.any {
+                        val l = it.trim().lowercase()
+                        l == "video call" || l == "voice call" || l == "missed voice call" || l == "missed video call" ||
+                            l.matches(Regex("^\\\\d+\\\\s+unread\\\\s+messages?$"))
+                    }) {
+                    continue
+                }
+
+                // 3. Extract the row's real WhatsApp timestamp (e.g. "7:54 am" or "19:45")
+                val msgTimeMs = extractRowTimestampMs(row, currentDayStartMs, sawDateHeader) ?: continue
+
+                // 4. Extract message content cleanly (prefer message_text / caption / document_title)
+                val desc = row.contentDescription?.toString()?.trim() ?: ""
+                var replyToContent: String? = null
+                if (desc.isNotEmpty()) {
+                    val replyPattern = Regex("^(.+?)\\\\s+replied to\\\\s+.+?\\\\.\\\\s*(.+?)\\\\.\\\\s*(.+?),\\\\s*\\\\d{1,2}:\\\\d{2}")
+                    val replyMatch = replyPattern.find(desc)
+                    if (replyMatch != null) {
+                        replyToContent = replyMatch.groupValues[2].trim()
+                    }
+                }
+
+                val msgNode = findNodeById(row, "com.whatsapp:id/message_text")
+                    ?: findNodeById(row, "com.whatsapp:id/caption")
+                val docNode = if (msgNode == null) findNodeById(row, "com.whatsapp:id/document_title") else null
+
+                val msgText: String? = when {
+                    msgNode != null && !msgNode.text.isNullOrBlank() -> msgNode.text.toString().trim()
+                    docNode != null && !docNode.text.isNullOrBlank() -> "📄 " + docNode.text.toString().trim()
+                    desc.isNotEmpty() && desc.contains(Regex("\\\\d{1,2}:\\\\d{2}")) -> {
+                        val raw = if (desc.startsWith("You:")) desc.substring(4) else desc
+                        cleanDescMessage(raw)
+                    }
+                    else -> rowTexts.firstOrNull { it != chatName && isValidMessage(it) }?.trim()
+                }
+
+                val isOut = desc.startsWith("You:") || isOutgoingMessage(msgNode ?: row, screenWidth)
+
+                if (msgNode != null && msgNode !== row) msgNode.recycle()
+                if (docNode != null && docNode !== row) docNode.recycle()
+
+                if (msgText.isNullOrBlank() || msgText == chatName || !isValidMessage(msgText)) continue
+
+                val sender = if (isOut) "You" else chatName
+
+                SyncHelper.saveMessage(applicationContext, chatName, sender, msgText, isOut, replyToContent, msgTimeMs)
+            } finally {
+                row.recycle()
+            }
+        }
+    }
+
+    private fun collectTexts(node: AccessibilityNodeInfo, list: MutableList<String>) {
+        val viewId = node.viewIdResourceName ?: ""
+        if (viewId == "com.whatsapp:id/quoted_message_holder" ||
+            viewId == "com.whatsapp:id/quoted_text" ||
+            viewId == "com.whatsapp:id/quoted_title") {
+            return
+        }
+        if (node.className?.toString() == "android.widget.TextView") {
+            val t = node.text?.toString()?.trim() ?: ""
+            if (t.isNotEmpty()) list.add(t)
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectTexts(child, list)
+            child.recycle()
+        }
+    }
+
+    private fun startOfTodayMs(): Long {
+        val cal = java.util.Calendar.getInstance()
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    private fun parseDateHeaderMs(rawText: String): Long? {
+        val text = rawText.trim().lowercase()
+        val cal = java.util.Calendar.getInstance()
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+
+        if (text == "today") return cal.timeInMillis
+        if (text == "yesterday") {
+            cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+            return cal.timeInMillis
+        }
+        val targetDow = weekdayNames[text]
+        if (targetDow != null) {
+            val todayDow = cal.get(java.util.Calendar.DAY_OF_WEEK)
+            var diff = (todayDow - targetDow + 7) % 7
+            if (diff == 0) diff = 7
+            cal.add(java.util.Calendar.DAY_OF_YEAR, -diff)
+            return cal.timeInMillis
+        }
+        val dateFormats = listOf("d MMMM yyyy", "d MMM yyyy", "MMMM d, yyyy", "MMM d, yyyy", "dd/MM/yyyy", "MM/dd/yyyy")
+        for (pattern in dateFormats) {
+            try {
+                val sdf = java.text.SimpleDateFormat(pattern, java.util.Locale.ENGLISH)
+                sdf.isLenient = false
+                val parsed = sdf.parse(rawText.trim())
+                if (parsed != null) return parsed.time
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    private fun extractRowTimestampMs(row: AccessibilityNodeInfo, dayStartMs: Long, sawDateHeader: Boolean): Long? {
+        var timeText: String? = null
+        val dateNode = findNodeById(row, "com.whatsapp:id/date")
+        if (dateNode != null) {
+            timeText = dateNode.text?.toString()?.trim()
+            if (dateNode !== row) dateNode.recycle()
+        }
+        if (timeText.isNullOrBlank()) {
+            val desc = row.contentDescription?.toString() ?: ""
+            val m = Regex("(\\\\d{1,2}:\\\\d{2}(?:\\\\s*(?:am|pm))?)", RegexOption.IGNORE_CASE).find(desc)
+            if (m != null) timeText = m.groupValues[1]
+        }
+        if (timeText.isNullOrBlank()) {
+            val texts = mutableListOf<String>()
+            collectTexts(row, texts)
+            timeText = texts.lastOrNull { isFullTimestamp(it) }
+        }
+        if (timeText.isNullOrBlank()) return null
+
+        val match = Regex("^(\\\\d{1,2}):(\\\\d{2})(?:\\\\s*(am|pm))?$", RegexOption.IGNORE_CASE).find(timeText.trim()) ?: return null
+        var hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: return null
+        val ampm = match.groupValues[3].lowercase()
+        if (ampm == "pm" && hour < 12) hour += 12
+        if (ampm == "am" && hour == 12) hour = 0
+        if (hour !in 0..23 || minute !in 0..59) return null
+
+        val cal = java.util.Calendar.getInstance()
+        cal.timeInMillis = dayStartMs
+        cal.set(java.util.Calendar.HOUR_OF_DAY, hour)
+        cal.set(java.util.Calendar.MINUTE, minute)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+
+        if (!sawDateHeader && cal.timeInMillis > System.currentTimeMillis() + 120_000L) {
+            cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        }
+        return cal.timeInMillis
     }
 
     private fun isChatInput(node: AccessibilityNodeInfo): Boolean {
@@ -399,7 +585,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             val child = node.getChild(i) ?: continue
             val res = findNodeById(child, id)
             if (res != null) {
-                child.recycle()
+                if (res !== child) child.recycle()
                 return res
             }
             child.recycle()
@@ -407,68 +593,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun extractMessages(node: AccessibilityNodeInfo, chatName: String, screenWidth: Int) {
-        val viewId = node.viewIdResourceName ?: ""
-        if (viewId == "com.whatsapp:id/quoted_message_holder" ||
-            viewId == "com.whatsapp:id/quoted_text" ||
-            viewId == "com.whatsapp:id/quoted_title") {
-            return
-        }
-
-        val className = node.className?.toString()
-
-        if (className == "android.widget.TextView") {
-            val text = node.text?.toString()?.trim() ?: ""
-            if (text.isNotEmpty() && text != chatName && isValidMessage(text)) {
-                val isOutgoing = isOutgoingMessage(node, screenWidth)
-                val sender = if (isOutgoing) "You" else chatName
-                SyncHelper.saveMessage(applicationContext, chatName, sender, text, isOutgoing)
-            }
-        } else if (className == "android.view.ViewGroup" || className == "android.widget.LinearLayout" || className == "android.widget.FrameLayout") {
-            val desc = node.contentDescription?.toString()?.trim() ?: ""
-            if (desc.isNotEmpty() && desc.contains(Regex("\\\\d{1,2}:\\\\d{2}"))) {
-                // Detect reply pattern: "Name replied to Name. OriginalText. ReplyText, timestamp"
-                val replyPattern = Regex("^(.+?)\\\\s+replied to\\\\s+.+?\\\\.\\\\s*(.+?)\\\\.\\\\s*(.+?),\\\\s*\\\\d{1,2}:\\\\d{2}")
-                val replyMatch = replyPattern.find(desc)
-                val isOutBubble = desc.startsWith("You:") || isOutgoingMessage(node, screenWidth)
-
-                if (replyMatch != null) {
-                    val replySender = replyMatch.groupValues[1].trim()
-                    val originalText = replyMatch.groupValues[2].trim()
-                    val replyText = replyMatch.groupValues[3].trim()
-                    val isOut = replySender == "You" || isOutBubble
-                    val finalSender = if (isOut) "You" else replySender
-                    if (replyText.isNotEmpty() && isValidMessage(replyText)) {
-                        SyncHelper.saveMessage(applicationContext, chatName, finalSender, replyText, isOut, originalText)
-                        return
-                    }
-                } else if (desc.startsWith("You:")) {
-                    val msg = cleanDescMessage(desc.substring(4))
-                    if (msg.isNotEmpty() && msg != chatName && isValidMessage(msg)) {
-                        SyncHelper.saveMessage(applicationContext, chatName, "You", msg, true)
-                        return
-                    }
-                } else if (!desc.contains("unread", ignoreCase = true)) {
-                    val msg = cleanDescMessage(desc)
-                    if (msg.isNotEmpty() && msg != chatName && isValidMessage(msg)) {
-                        val sender = if (isOutBubble) "You" else chatName
-                        SyncHelper.saveMessage(applicationContext, chatName, sender, msg, isOutBubble)
-                        return
-                    }
-                }
-            }
-        }
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            extractMessages(child, chatName, screenWidth)
-            child.recycle()
-        }
-    }
-
     private fun cleanDescMessage(raw: String): String {
         var cleaned = raw.trim()
-        // Strip trailing delivery status & timestamp e.g. ", 5:29 pm, Delivered" or ", 17:29"
         cleaned = cleaned.replace(Regex(",\\\\s*(Read|Delivered|Sent|Pending|Seen)$", RegexOption.IGNORE_CASE), "")
         cleaned = cleaned.replace(Regex(",\\\\s*\\\\d{1,2}:\\\\d{2}(\\\\s*(am|pm))?$", RegexOption.IGNORE_CASE), "")
         return cleaned.trim()
@@ -476,8 +602,13 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
     private fun isValidMessage(text: String): Boolean {
         val trimmed = text.trim()
-        if (uiStrings.contains(trimmed)) return false
+        if (uiStrings.any { it.equals(trimmed, ignoreCase = true) }) return false
+        if (weekdayNames.containsKey(trimmed.lowercase())) return false
         if (trimmed.matches(Regex("^\\\\d+\\\\s+unread\\\\s+messages?$", RegexOption.IGNORE_CASE))) return false
+        if (trimmed.matches(Regex("^\\\\d+\\\\s+pages?$", RegexOption.IGNORE_CASE))) return false
+        if (trimmed.matches(Regex("^\\\\d+(?:\\\\.\\\\d+)?\\\\s*(?:B|KB|MB|GB)$", RegexOption.IGNORE_CASE))) return false
+        if (trimmed.matches(Regex("^\\\\d+\\\\s*(?:sec|secs|min|mins|hr|hrs)$", RegexOption.IGNORE_CASE))) return false
+        if (trimmed.startsWith("last seen ", ignoreCase = true)) return false
         if (isFullTimestamp(trimmed)) return false
         if (isDate(trimmed)) return false
         for (p in junkPatterns) {
