@@ -361,10 +361,11 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             val screenHeight = rootRect.height()
 
             val chatName = extractChatName(root, screenWidth, screenHeight)
+            val stickyDateMs = findStickyDateHeaderMs(root, screenHeight)
 
             val listNode = findMessageListContainer(root)
             if (listNode != null) {
-                extractChatRows(listNode, chatName)
+                extractChatRows(listNode, chatName, stickyDateMs)
                 if (listNode !== root) listNode.recycle()
             }
 
@@ -428,6 +429,33 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
     private data class TextNodeInfo(val text: String, val rect: android.graphics.Rect)
 
+    private fun findStickyDateHeaderMs(node: AccessibilityNodeInfo, screenHeight: Int): Long? {
+        val candidates = mutableListOf<Pair<Int, Long>>()
+        collectStickyDates(node, screenHeight, candidates)
+        return candidates.minByOrNull { it.first }?.second
+    }
+
+    private fun collectStickyDates(node: AccessibilityNodeInfo, screenHeight: Int, out: MutableList<Pair<Int, Long>>) {
+        if (node.className?.toString() == "android.widget.TextView") {
+            val t = node.text?.toString()?.trim() ?: ""
+            if (t.isNotEmpty()) {
+                val parsed = parseDateHeaderMs(t)
+                if (parsed != null) {
+                    val rect = android.graphics.Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.top >= (screenHeight * 0.08) && rect.top <= (screenHeight * 0.30)) {
+                        out.add(Pair(rect.top, parsed))
+                    }
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectStickyDates(child, screenHeight, out)
+            child.recycle()
+        }
+    }
+
     private fun findMessageListContainer(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val id = node.viewIdResourceName ?: ""
         val cls = node.className?.toString() ?: ""
@@ -446,7 +474,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun extractChatRows(listNode: AccessibilityNodeInfo, chatName: String) {
+    private fun extractChatRows(listNode: AccessibilityNodeInfo, chatName: String, stickyDateMs: Long?) {
         val childCount = listNode.childCount
         if (childCount <= 0) return
 
@@ -462,18 +490,19 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             rowInfos.add(Pair(row, textNodes))
         }
 
-        // Determine initial day for rows appearing ABOVE the first visible date header:
-        // if the first visible date header is e.g. 27 Nov, rows above it are at least 1 day earlier (26 Nov)
+        // Prefer WhatsApp's floating sticky date pill (e.g. "18 October 2026"); otherwise fall back to firstVisibleDate - 1 day
         val firstVisibleDate = rowDates.firstOrNull { it != null }
-        var currentDayStartMs = if (firstVisibleDate != null) {
-            val c = java.util.Calendar.getInstance()
-            c.timeInMillis = firstVisibleDate
-            c.add(java.util.Calendar.DAY_OF_YEAR, -1)
-            c.timeInMillis
-        } else {
-            startOfTodayMs()
+        var currentDayStartMs = when {
+            stickyDateMs != null -> stickyDateMs
+            firstVisibleDate != null -> {
+                val c = java.util.Calendar.getInstance()
+                c.timeInMillis = firstVisibleDate
+                c.add(java.util.Calendar.DAY_OF_YEAR, -1)
+                c.timeInMillis
+            }
+            else -> startOfTodayMs()
         }
-        var sawDateHeader = firstVisibleDate != null
+        var sawDateHeader = stickyDateMs != null || firstVisibleDate != null
 
         for (idx in rowInfos.indices) {
             val (row, textNodes) = rowInfos[idx]

@@ -1,6 +1,6 @@
 {
-  "versionCode": 6,
-  "versionName": "1.0.5",
+  "versionCode": 7,
+  "versionName": "1.0.6",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Detect inline WhatsApp date dividers inside message rows and preserve exact chronological order across days"
+  "changelog": "Detect WhatsApp floating sticky date header at top of scrolled chats for exact historical dates"
 }
