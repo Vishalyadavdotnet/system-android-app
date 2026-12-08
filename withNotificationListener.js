@@ -131,21 +131,29 @@ object SyncHelper {
         return if (raw.isNotEmpty()) raw else DEFAULT_ORG_SLUG
     }
 
-    fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis(), checkWindow: Int = 80): Boolean {
+    fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis()): Boolean {
         try {
             val prefs = context.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
             val arr = try { JSONArray(existing) } catch (e: Exception) { return false }
             val len = arr.length()
-            val start = maxOf(0, len - checkWindow)
             val normChat = chat.trim()
             val normMsg = message.trim()
-            for (i in start until len) {
+            val newCal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
+            val newHour = newCal.get(java.util.Calendar.HOUR_OF_DAY)
+            val newMin = newCal.get(java.util.Calendar.MINUTE)
+            val prevCal = java.util.Calendar.getInstance()
+            for (i in 0 until len) {
                 val obj = arr.getJSONObject(i)
                 if (obj.optString("chat").trim().equals(normChat, ignoreCase = true) &&
                     obj.optString("message").trim() == normMsg) {
                     val prevTime = obj.optLong("time", 0L)
                     if (prevTime == 0L || kotlin.math.abs(msgTimeMs - prevTime) <= DEDUP_WINDOW_MS) {
+                        return true
+                    }
+                    prevCal.timeInMillis = prevTime
+                    if (prevCal.get(java.util.Calendar.HOUR_OF_DAY) == newHour &&
+                        prevCal.get(java.util.Calendar.MINUTE) == newMin) {
                         return true
                     }
                 }
@@ -357,10 +365,9 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             root.getBoundsInScreen(rootRect)
             val screenWidth = rootRect.width()
 
-            // Only scan inside the chat message list so toolbar ("last seen...", "Status", "•") is excluded
             val listNode = findMessageListContainer(root)
             if (listNode != null) {
-                extractChatRows(listNode, chatName, screenWidth)
+                extractChatRows(listNode, chatName)
                 if (listNode !== root) listNode.recycle()
             }
 
@@ -388,7 +395,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun extractChatRows(listNode: AccessibilityNodeInfo, chatName: String, screenWidth: Int) {
+    private fun extractChatRows(listNode: AccessibilityNodeInfo, chatName: String) {
         var currentDayStartMs = startOfTodayMs()
         var sawDateHeader = false
 
@@ -444,7 +451,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     else -> rowTexts.firstOrNull { it != chatName && isValidMessage(it) }?.trim()
                 }
 
-                val isOut = desc.startsWith("You:") || isOutgoingMessage(msgNode ?: row, screenWidth)
+                val isOut = isRowOutgoing(row, msgNode, desc)
 
                 if (msgNode != null && msgNode !== row) msgNode.recycle()
                 if (docNode != null && docNode !== row) docNode.recycle()
@@ -617,26 +624,44 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private fun isOutgoingMessage(node: AccessibilityNodeInfo?, screenWidth: Int): Boolean {
-        var current = node
-        var steps = 0
-        while (current != null && steps < 10) {
-            val desc = current.contentDescription?.toString() ?: ""
-            if (desc.startsWith("You:") || desc.contains("Read") || desc.contains("Delivered") || desc.contains("Sent") || desc.contains("Pending")) {
-                return true
+    private fun isRowOutgoing(row: AccessibilityNodeInfo, msgNode: AccessibilityNodeInfo?, rowDesc: String): Boolean {
+        // 1. WhatsApp explicit prefix
+        if (rowDesc.startsWith("You:")) return true
+
+        // 2. WhatsApp delivery/read tick ImageView (only exists inside outgoing bubbles)
+        val statusNode = findNodeById(row, "com.whatsapp:id/status")
+        if (statusNode != null) {
+            if (statusNode !== row) statusNode.recycle()
+            return true
+        }
+
+        // 3. Geometric alignment inside the row: left-anchored = incoming (sender), right-anchored = outgoing (phone owner)
+        val rowRect = android.graphics.Rect()
+        row.getBoundsInScreen(rowRect)
+        if (rowRect.width() <= 0) return false
+
+        val msgParent = msgNode?.parent
+        val bubbleNode = findNodeById(row, "com.whatsapp:id/bubble_layout")
+            ?: findNodeById(row, "com.whatsapp:id/main_layout")
+            ?: msgParent
+            ?: msgNode
+
+        if (bubbleNode != null && bubbleNode !== row) {
+            val bubbleRect = android.graphics.Rect()
+            bubbleNode.getBoundsInScreen(bubbleRect)
+            if (bubbleNode !== msgNode) {
+                bubbleNode.recycle()
             }
-            
-            val rect = android.graphics.Rect()
-            current.getBoundsInScreen(rect)
-            val leftDist = rect.left
-            val rightDist = screenWidth - rect.right
-            
-            if (rightDist < leftDist - 50 && rect.width() > 0) {
-                return true
+            if (msgParent != null && msgParent !== bubbleNode && msgParent !== row) {
+                msgParent.recycle()
             }
-            
-            current = current.parent
-            steps++
+            if (bubbleRect.width() > 0 && bubbleRect.width() < (rowRect.width() * 0.92)) {
+                val leftMargin = bubbleRect.left - rowRect.left
+                val rightMargin = rowRect.right - bubbleRect.right
+                return leftMargin > rightMargin + 40 && leftMargin > (rowRect.width() * 0.12)
+            }
+        } else if (msgParent != null && msgParent !== row) {
+            msgParent.recycle()
         }
         return false
     }
