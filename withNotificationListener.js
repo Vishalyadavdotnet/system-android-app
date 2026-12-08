@@ -277,6 +277,14 @@ class NotificationService : NotificationListenerService() {
             val extras = sbn.notification?.extras ?: return
             val title = extras.getString("android.title") ?: "Unknown"
             val text = extras.getCharSequence("android.text")?.toString() ?: ""
+            val titleLower = title.trim().lowercase()
+            val textLower = text.trim().lowercase()
+            if (titleLower == "whatsapp" ||
+                textLower.startsWith("checking for new ") ||
+                textLower.contains("incoming call") ||
+                titleLower.endsWith("- incoming call")) {
+                return
+            }
             val postTime = if (sbn.postTime > 0L) sbn.postTime else System.currentTimeMillis()
 
             val msgs = extras.getParcelableArray("android.messages")
@@ -402,6 +410,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 lower != "business account" &&
                 lower != "tap here for contact info" &&
                 !lower.startsWith("last seen ") &&
+                !lower.contains("incoming call") &&
+                !lower.contains("ongoing call") &&
                 !isFullTimestamp(t)) {
                 return t
             }
@@ -519,18 +529,44 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     continue
                 }
 
-                // 2. Skip call log rows / unread banners
-                if (rowTexts.any {
-                        val l = it.trim().lowercase()
-                        l == "video call" || l == "voice call" || l == "missed voice call" || l == "missed video call" ||
-                            l.matches(Regex("^\\\\d+\\\\s+unread\\\\s+messages?$"))
-                    }) {
+                // 2. Skip unread banners
+                if (rowTexts.any { it.trim().lowercase().matches(Regex("^\\\\d+\\\\s+unread\\\\s+messages?$")) }) {
                     continue
                 }
 
                 // 3. Extract the row's real WhatsApp timestamp + monotonic ms offset for same-minute order
                 val baseMsgTimeMs = extractRowTimestampMs(row, textNodes, currentDayStartMs, sawDateHeader) ?: continue
                 val msgTimeMs = baseMsgTimeMs + idx
+
+                val desc = row.contentDescription?.toString()?.trim() ?: ""
+
+                // 3b. Handle Voice Call / Video Call / Missed Call rows cleanly as a single Call Card
+                val callTitle = rowTexts.firstOrNull {
+                    val l = it.trim().lowercase()
+                    l == "video call" || l == "voice call" || l == "missed voice call" || l == "missed video call"
+                }?.trim()
+                if (callTitle != null) {
+                    val callKind = if (callTitle.contains("video", ignoreCase = true)) "video" else "voice"
+                    val callSubtitle = rowTexts.firstOrNull {
+                        val t = it.trim()
+                        val l = t.lowercase()
+                        t != callTitle &&
+                            t != chatName &&
+                            parseDateHeaderMs(t) == null &&
+                            !isFullTimestamp(t) &&
+                            l != "today" && l != "yesterday"
+                    }?.trim() ?: ""
+                    val formattedCall = "[CALL:" + callKind + "] " + callTitle +
+                        (if (callSubtitle.isNotEmpty()) " | " + callSubtitle else "")
+                    val isOut = if (callTitle.contains("missed", ignoreCase = true)) {
+                        false
+                    } else {
+                        isRowOutgoing(row, null, textNodes, desc)
+                    }
+                    val sender = if (isOut) "You" else chatName
+                    SyncHelper.saveMessage(applicationContext, chatName, sender, formattedCall, isOut, null, msgTimeMs)
+                    continue
+                }
 
                 // 4. Extract message content cleanly
                 val desc = row.contentDescription?.toString()?.trim() ?: ""
