@@ -1,6 +1,6 @@
 {
-  "versionCode": 7,
-  "versionName": "1.0.6",
+  "versionCode": 8,
+  "versionName": "1.0.7",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Detect WhatsApp floating sticky date header at top of scrolled chats for exact historical dates"
+  "changelog": "Capture WhatsApp Voice Call, Video Call, and Missed Call cards in Accessibility Service"
 }
