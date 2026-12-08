@@ -355,15 +355,12 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 return
             }
 
-            var chatName = "Unknown"
-            val contactNode = findNodeById(root, "com.whatsapp:id/conversation_contact_name")
-            if (contactNode != null && !contactNode.text.isNullOrEmpty()) {
-                chatName = contactNode.text.toString().trim()
-            }
-
             val rootRect = android.graphics.Rect()
             root.getBoundsInScreen(rootRect)
             val screenWidth = rootRect.width()
+            val screenHeight = rootRect.height()
+
+            val chatName = extractChatName(root, screenWidth, screenHeight)
 
             val listNode = findMessageListContainer(root)
             if (listNode != null) {
@@ -376,6 +373,60 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             Log.e("SRAAS_ACC", "Accessibility error", e)
         }
     }
+
+    private fun extractChatName(root: AccessibilityNodeInfo, screenWidth: Int, screenHeight: Int): String {
+        val idCandidates = listOf("com.whatsapp:id/conversation_contact_name", "com.whatsapp.w4b:id/conversation_contact_name")
+        for (id in idCandidates) {
+            val contactNode = findNodeById(root, id)
+            if (contactNode != null) {
+                val txt = contactNode.text?.toString()?.trim()
+                if (contactNode !== root) contactNode.recycle()
+                if (!txt.isNullOrEmpty()) return txt
+            }
+        }
+
+        // ID-free fallback: topmost TextView in the header region (top 16% of screen, right of back button/avatar)
+        val headerNodes = mutableListOf<TextNodeInfo>()
+        collectHeaderTextNodes(root, screenWidth, screenHeight, headerNodes)
+        headerNodes.sortBy { it.rect.top }
+        for (item in headerNodes) {
+            val t = item.text.trim()
+            val lower = t.lowercase()
+            if (t.isNotEmpty() &&
+                lower != "whatsapp" &&
+                lower != "whatsapp business" &&
+                lower != "search" &&
+                lower != "online" &&
+                lower != "typing..." &&
+                lower != "business account" &&
+                lower != "tap here for contact info" &&
+                !lower.startsWith("last seen ") &&
+                !isFullTimestamp(t)) {
+                return t
+            }
+        }
+        return "Unknown"
+    }
+
+    private fun collectHeaderTextNodes(node: AccessibilityNodeInfo, screenWidth: Int, screenHeight: Int, out: MutableList<TextNodeInfo>) {
+        if (node.className?.toString() == "android.widget.TextView") {
+            val t = node.text?.toString()?.trim() ?: ""
+            if (t.isNotEmpty()) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.top >= 0 && rect.top < (screenHeight * 0.16) && rect.left > (screenWidth * 0.08)) {
+                    out.add(TextNodeInfo(t, rect))
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectHeaderTextNodes(child, screenWidth, screenHeight, out)
+            child.recycle()
+        }
+    }
+
+    private data class TextNodeInfo(val text: String, val rect: android.graphics.Rect)
 
     private fun findMessageListContainer(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val id = node.viewIdResourceName ?: ""
@@ -402,9 +453,11 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         for (i in 0 until listNode.childCount) {
             val row = listNode.getChild(i) ?: continue
             try {
-                // 1. Check if this row is a date header (Today, Yesterday, Friday, etc.)
-                val rowTexts = mutableListOf<String>()
-                collectTexts(row, rowTexts)
+                val textNodes = mutableListOf<TextNodeInfo>()
+                collectTextNodes(row, textNodes)
+                val rowTexts = textNodes.map { it.text }
+
+                // 1. Check if this row is a date header (Today, Yesterday, Friday, 23 November 2026, etc.)
                 if (rowTexts.size == 1) {
                     val parsedDay = parseDateHeaderMs(rowTexts[0])
                     if (parsedDay != null) {
@@ -424,9 +477,9 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 }
 
                 // 3. Extract the row's real WhatsApp timestamp (e.g. "7:54 am" or "19:45")
-                val msgTimeMs = extractRowTimestampMs(row, currentDayStartMs, sawDateHeader) ?: continue
+                val msgTimeMs = extractRowTimestampMs(row, textNodes, currentDayStartMs, sawDateHeader) ?: continue
 
-                // 4. Extract message content cleanly (prefer message_text / caption / document_title)
+                // 4. Extract message content cleanly
                 val desc = row.contentDescription?.toString()?.trim() ?: ""
                 var replyToContent: String? = null
                 if (desc.isNotEmpty()) {
@@ -441,17 +494,26 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     ?: findNodeById(row, "com.whatsapp:id/caption")
                 val docNode = if (msgNode == null) findNodeById(row, "com.whatsapp:id/document_title") else null
 
+                val validTextNodes = textNodes.filter { it.text != chatName && isValidMessage(it.text) }
+
                 val msgText: String? = when {
                     msgNode != null && !msgNode.text.isNullOrBlank() -> msgNode.text.toString().trim()
                     docNode != null && !docNode.text.isNullOrBlank() -> "📄 " + docNode.text.toString().trim()
+                    validTextNodes.isNotEmpty() -> {
+                        // In quoted reply bubbles, quoted text comes first and the actual reply is the last valid TextView
+                        if (replyToContent == null && validTextNodes.size >= 2) {
+                            replyToContent = validTextNodes[validTextNodes.size - 2].text
+                        }
+                        validTextNodes.last().text
+                    }
                     desc.isNotEmpty() && desc.contains(Regex("\\\\d{1,2}:\\\\d{2}")) -> {
                         val raw = if (desc.startsWith("You:")) desc.substring(4) else desc
                         cleanDescMessage(raw)
                     }
-                    else -> rowTexts.firstOrNull { it != chatName && isValidMessage(it) }?.trim()
+                    else -> null
                 }
 
-                val isOut = isRowOutgoing(row, msgNode, desc)
+                val isOut = isRowOutgoing(row, msgNode, textNodes, desc)
 
                 if (msgNode != null && msgNode !== row) msgNode.recycle()
                 if (docNode != null && docNode !== row) docNode.recycle()
@@ -467,7 +529,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun collectTexts(node: AccessibilityNodeInfo, list: MutableList<String>) {
+    private fun collectTextNodes(node: AccessibilityNodeInfo, list: MutableList<TextNodeInfo>) {
         val viewId = node.viewIdResourceName ?: ""
         if (viewId == "com.whatsapp:id/quoted_message_holder" ||
             viewId == "com.whatsapp:id/quoted_text" ||
@@ -476,11 +538,15 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
         if (node.className?.toString() == "android.widget.TextView") {
             val t = node.text?.toString()?.trim() ?: ""
-            if (t.isNotEmpty()) list.add(t)
+            if (t.isNotEmpty()) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                list.add(TextNodeInfo(t, rect))
+            }
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            collectTexts(child, list)
+            collectTextNodes(child, list)
             child.recycle()
         }
     }
@@ -527,7 +593,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun extractRowTimestampMs(row: AccessibilityNodeInfo, dayStartMs: Long, sawDateHeader: Boolean): Long? {
+    private fun extractRowTimestampMs(row: AccessibilityNodeInfo, textNodes: List<TextNodeInfo>, dayStartMs: Long, sawDateHeader: Boolean): Long? {
         var timeText: String? = null
         val dateNode = findNodeById(row, "com.whatsapp:id/date")
         if (dateNode != null) {
@@ -540,9 +606,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             if (m != null) timeText = m.groupValues[1]
         }
         if (timeText.isNullOrBlank()) {
-            val texts = mutableListOf<String>()
-            collectTexts(row, texts)
-            timeText = texts.lastOrNull { isFullTimestamp(it) }
+            timeText = textNodes.lastOrNull { isFullTimestamp(it.text) }?.text
         }
         if (timeText.isNullOrBlank()) return null
 
@@ -624,44 +688,63 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private fun isRowOutgoing(row: AccessibilityNodeInfo, msgNode: AccessibilityNodeInfo?, rowDesc: String): Boolean {
+    private fun hasStatusTickImageView(node: AccessibilityNodeInfo): Boolean {
+        if (node.className?.toString() == "android.widget.ImageView") {
+            val d = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+            if (d == "read" || d == "delivered" || d == "sent" || d == "pending" || d == "waiting" || d == "seen") {
+                return true
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val hit = hasStatusTickImageView(child)
+            child.recycle()
+            if (hit) return true
+        }
+        return false
+    }
+
+    private fun isRowOutgoing(
+        row: AccessibilityNodeInfo,
+        msgNode: AccessibilityNodeInfo?,
+        textNodes: List<TextNodeInfo>,
+        rowDesc: String
+    ): Boolean {
         // 1. WhatsApp explicit prefix
         if (rowDesc.startsWith("You:")) return true
 
-        // 2. WhatsApp delivery/read tick ImageView (only exists inside outgoing bubbles)
+        // 2. WhatsApp delivery/read tick ImageView (by ID or exact ImageView contentDescription)
         val statusNode = findNodeById(row, "com.whatsapp:id/status")
         if (statusNode != null) {
             if (statusNode !== row) statusNode.recycle()
             return true
         }
+        if (hasStatusTickImageView(row)) return true
 
-        // 3. Geometric alignment inside the row: left-anchored = incoming (sender), right-anchored = outgoing (phone owner)
+        // 3. Pure geometry using text bounds inside row: left-anchored = incoming, right-anchored = outgoing
         val rowRect = android.graphics.Rect()
         row.getBoundsInScreen(rowRect)
         if (rowRect.width() <= 0) return false
 
-        val msgParent = msgNode?.parent
-        val bubbleNode = findNodeById(row, "com.whatsapp:id/bubble_layout")
-            ?: findNodeById(row, "com.whatsapp:id/main_layout")
-            ?: msgParent
-            ?: msgNode
+        val validRects = textNodes.map { it.rect }.filter { it.width() > 0 && it.right > it.left }
+        if (validRects.isNotEmpty()) {
+            val minLeft = validRects.minOf { it.left }
+            val maxRight = validRects.maxOf { it.right }
+            val leftMargin = minLeft - rowRect.left
+            val rightMargin = rowRect.right - maxRight
+            if (leftMargin > rightMargin + 35 && leftMargin > (rowRect.width() * 0.11)) {
+                return true
+            }
+            return false
+        }
 
-        if (bubbleNode != null && bubbleNode !== row) {
-            val bubbleRect = android.graphics.Rect()
-            bubbleNode.getBoundsInScreen(bubbleRect)
-            if (bubbleNode !== msgNode) {
-                bubbleNode.recycle()
-            }
-            if (msgParent != null && msgParent !== bubbleNode && msgParent !== row) {
-                msgParent.recycle()
-            }
-            if (bubbleRect.width() > 0 && bubbleRect.width() < (rowRect.width() * 0.92)) {
-                val leftMargin = bubbleRect.left - rowRect.left
-                val rightMargin = rowRect.right - bubbleRect.right
-                return leftMargin > rightMargin + 40 && leftMargin > (rowRect.width() * 0.12)
-            }
-        } else if (msgParent != null && msgParent !== row) {
-            msgParent.recycle()
+        // Fallback if only msgNode bounds exist
+        if (msgNode != null && msgNode !== row) {
+            val msgRect = android.graphics.Rect()
+            msgNode.getBoundsInScreen(msgRect)
+            val leftMargin = msgRect.left - rowRect.left
+            val rightMargin = rowRect.right - msgRect.right
+            return leftMargin > rightMargin + 35 && leftMargin > (rowRect.width() * 0.11)
         }
         return false
     }
