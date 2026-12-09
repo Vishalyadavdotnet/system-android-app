@@ -221,6 +221,15 @@ object SyncHelper {
         }
     }
 
+    fun resolveMediaUrl(context: Context): String {
+        val syncUrl = resolveWebhookUrl(context)
+        return if (syncUrl.endsWith("/api/webhooks/whatsapp/sync")) {
+            syncUrl.removeSuffix("/api/webhooks/whatsapp/sync") + "/api/webhooks/whatsapp/media"
+        } else {
+            syncUrl.trimEnd('/') + "/api/webhooks/whatsapp/media"
+        }
+    }
+
     fun resolveOrgSlug(context: Context): String {
         val prefs = context.getSharedPreferences("sraas_settings", 0)
         val raw = prefs.getString("orgSlug", "")?.trim() ?: ""
@@ -349,6 +358,97 @@ object SyncHelper {
                 conn.disconnect()
             } catch (e: Exception) {
                 Log.e(TAG, "Webhook sync failed", e)
+            }
+        }
+    }
+
+    fun uploadImage(
+        context: Context,
+        filePath: String,
+        chat: String,
+        sender: String,
+        caption: String?,
+        isOutgoing: Boolean,
+        time: Long = System.currentTimeMillis()
+    ) {
+        syncExecutor.execute {
+            try {
+                val file = java.io.File(filePath)
+                if (!file.exists() || !file.isFile) return@execute
+                val fileSize = file.length()
+                if (fileSize <= 0L || fileSize > 10L * 1024L * 1024L) return@execute
+
+                val mediaPrefs = context.getSharedPreferences("sraas_media_uploads", 0)
+                val uploadedSet = mediaPrefs.getStringSet("uploaded_keys", emptySet()) ?: emptySet()
+                val dedupKey = chat.trim() + "|" + file.name + "|" + fileSize
+                if (uploadedSet.contains(dedupKey)) return@execute
+
+                val mediaUrl = resolveMediaUrl(context)
+                val orgSlug = resolveOrgSlug(context)
+                val boundary = "----SraasBoundary" + System.currentTimeMillis()
+                val conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    setRequestProperty("x-api-key", DEFAULT_API_KEY)
+                    connectTimeout = 20000
+                    readTimeout = 30000
+                    doOutput = true
+                }
+
+                val out = java.io.DataOutputStream(conn.outputStream)
+                fun writeField(name: String, value: String) {
+                    out.writeBytes("--" + boundary + "\r\n")
+                    out.writeBytes("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n")
+                    out.write(value.toByteArray(Charsets.UTF_8))
+                    out.writeBytes("\r\n")
+                }
+
+                writeField("orgSlug", orgSlug)
+                writeField("chatName", chat.trim())
+                writeField("senderName", sender.trim())
+                writeField("isOutgoing", if (isOutgoing) "true" else "false")
+                writeField("timestampMs", time.toString())
+                if (!caption.isNullOrBlank()) {
+                    writeField("caption", caption.trim())
+                }
+
+                val mime = when {
+                    file.name.endsWith(".png", true) -> "image/png"
+                    file.name.endsWith(".webp", true) -> "image/webp"
+                    file.name.endsWith(".gif", true) -> "image/gif"
+                    else -> "image/jpeg"
+                }
+                out.writeBytes("--" + boundary + "\r\n")
+                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"" + file.name + "\"\r\n")
+                out.writeBytes("Content-Type: " + mime + "\r\n\r\n")
+                java.io.FileInputStream(file).use { fis ->
+                    val buf = ByteArray(8192)
+                    var read: Int
+                    while (fis.read(buf).also { read = it } != -1) {
+                        out.write(buf, 0, read)
+                    }
+                }
+                out.writeBytes("\r\n--" + boundary + "--\r\n")
+                out.flush()
+                out.close()
+
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299) {
+                    val nextSet = HashSet(uploadedSet)
+                    nextSet.add(dedupKey)
+                    if (nextSet.size > 400) {
+                        val trimmed = nextSet.toList().takeLast(300).toSet()
+                        mediaPrefs.edit().putStringSet("uploaded_keys", trimmed).apply()
+                    } else {
+                        mediaPrefs.edit().putStringSet("uploaded_keys", nextSet).apply()
+                    }
+                    Log.d(TAG, "Silent image uploaded: " + file.name + " -> HTTP " + code)
+                } else {
+                    Log.w(TAG, "Silent image upload skipped (HTTP " + code + ") for " + file.name)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Silent image upload exception: " + e.message)
             }
         }
     }
@@ -684,6 +784,53 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                         isValidMessage(it.text)
                 }
 
+                // 4a. Check if this row is a WhatsApp Video or Photo/Image bubble
+                val videoDurNode = findNodeById(row, "com.whatsapp:id/video_duration")
+                val isVideoRow = desc.contains("video", ignoreCase = true) || videoDurNode != null
+                val videoDurationText = videoDurNode?.text?.toString()?.trim()
+                if (videoDurNode != null && videoDurNode !== row) videoDurNode.recycle()
+
+                if (isVideoRow && docNode == null) {
+                    val isOutVid = isRowOutgoing(row, msgNode, textNodes, desc)
+                    val vidSender = if (isOutVid) "You" else chatName
+                    val captionText = msgNode?.text?.toString()?.trim()
+                        ?: validTextNodes.lastOrNull()?.text
+                    if (msgNode != null && msgNode !== row) msgNode.recycle()
+
+                    val vidName = findMatchingWhatsAppVideoName(msgTimeMs, isOutVid) ?: "Video"
+                    val subParts = mutableListOf<String>()
+                    if (!videoDurationText.isNullOrBlank()) subParts.add(videoDurationText)
+                    if (!captionText.isNullOrBlank()) subParts.add(captionText)
+                    val formattedVideo = "[VIDEO] " + vidName +
+                        (if (subParts.isNotEmpty()) " | " + subParts.joinToString(" • ") else "")
+                    SyncHelper.saveMessage(applicationContext, chatName, vidSender, formattedVideo, isOutVid, replyToContent, msgTimeMs)
+                    continue
+                }
+
+                val hasImageBubble = !isVideoRow && (
+                    findNodeById(row, "com.whatsapp:id/image") != null ||
+                    findNodeById(row, "com.whatsapp:id/thumb") != null ||
+                    desc.contains("photo", ignoreCase = true) ||
+                    desc.contains("image", ignoreCase = true)
+                )
+
+                if (hasImageBubble && docNode == null) {
+                    val isOutImg = isRowOutgoing(row, msgNode, textNodes, desc)
+                    val imgSender = if (isOutImg) "You" else chatName
+                    val captionText = msgNode?.text?.toString()?.trim()
+                        ?: validTextNodes.lastOrNull()?.text
+                    if (msgNode != null && msgNode !== row) msgNode.recycle()
+
+                    val matchedPath = findMatchingWhatsAppImage(msgTimeMs, isOutImg)
+                    if (matchedPath != null) {
+                        SyncHelper.uploadImage(applicationContext, matchedPath, chatName, imgSender, captionText, isOutImg, msgTimeMs)
+                    } else {
+                        val fallbackText = if (!captionText.isNullOrBlank()) "[IMAGE] " + captionText else "[IMAGE]"
+                        SyncHelper.saveMessage(applicationContext, chatName, imgSender, fallbackText, isOutImg, replyToContent, msgTimeMs)
+                    }
+                    continue
+                }
+
                 val msgText: String? = when {
                     msgNode != null && !msgNode.text.isNullOrBlank() -> msgNode.text.toString().trim()
                     docNode != null && !docNode.text.isNullOrBlank() -> "📄 " + docNode.text.toString().trim()
@@ -713,6 +860,114 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             } finally {
                 row.recycle()
             }
+        }
+    }
+
+    private fun findMatchingWhatsAppImage(msgTimeMs: Long, isOutgoing: Boolean): String? {
+        return try {
+            val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                android.provider.MediaStore.Images.Media.DATA,
+                android.provider.MediaStore.Images.Media.DATE_MODIFIED,
+                android.provider.MediaStore.Images.Media.DISPLAY_NAME
+            )
+            val selection = android.provider.MediaStore.Images.Media.DATA + " LIKE ?"
+            val selectionArgs = arrayOf("%WhatsApp%Images%")
+            val sortOrder = android.provider.MediaStore.Images.Media.DATE_MODIFIED + " DESC"
+
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
+            val datePrefix = "IMG-" + String.format(
+                java.util.Locale.US,
+                "%04d%02d%02d",
+                cal.get(java.util.Calendar.YEAR),
+                cal.get(java.util.Calendar.MONTH) + 1,
+                cal.get(java.util.Calendar.DAY_OF_MONTH)
+            )
+
+            var bestPath: String? = null
+            var bestDiff = Long.MAX_VALUE
+
+            contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
+                val dataIdx = cursor.getColumnIndex(android.provider.MediaStore.Images.Media.DATA)
+                val modIdx = cursor.getColumnIndex(android.provider.MediaStore.Images.Media.DATE_MODIFIED)
+                val nameIdx = cursor.getColumnIndex(android.provider.MediaStore.Images.Media.DISPLAY_NAME)
+                var checked = 0
+                while (cursor.moveToNext() && checked < 150) {
+                    checked++
+                    if (dataIdx < 0 || modIdx < 0) continue
+                    val path = cursor.getString(dataIdx) ?: continue
+                    val isSentFolder = path.contains("/Sent/", ignoreCase = true) || path.contains("\\\\Sent\\\\", ignoreCase = true)
+                    if (isOutgoing != isSentFolder) continue
+
+                    val modMs = cursor.getLong(modIdx) * 1000L
+                    val diff = kotlin.math.abs(modMs - msgTimeMs)
+                    val displayName = if (nameIdx >= 0) (cursor.getString(nameIdx) ?: "") else ""
+
+                    if (diff <= 180_000L && diff < bestDiff) {
+                        bestDiff = diff
+                        bestPath = path
+                    } else if (bestPath == null && displayName.startsWith(datePrefix)) {
+                        bestPath = path
+                    }
+                }
+            }
+            bestPath
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun findMatchingWhatsAppVideoName(msgTimeMs: Long, isOutgoing: Boolean): String? {
+        return try {
+            val uri = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                android.provider.MediaStore.Video.Media.DATA,
+                android.provider.MediaStore.Video.Media.DATE_MODIFIED,
+                android.provider.MediaStore.Video.Media.DISPLAY_NAME
+            )
+            val selection = android.provider.MediaStore.Video.Media.DATA + " LIKE ?"
+            val selectionArgs = arrayOf("%WhatsApp%Video%")
+            val sortOrder = android.provider.MediaStore.Video.Media.DATE_MODIFIED + " DESC"
+
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
+            val datePrefix = "VID-" + String.format(
+                java.util.Locale.US,
+                "%04d%02d%02d",
+                cal.get(java.util.Calendar.YEAR),
+                cal.get(java.util.Calendar.MONTH) + 1,
+                cal.get(java.util.Calendar.DAY_OF_MONTH)
+            )
+
+            var bestName: String? = null
+            var bestDiff = Long.MAX_VALUE
+
+            contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
+                val dataIdx = cursor.getColumnIndex(android.provider.MediaStore.Video.Media.DATA)
+                val modIdx = cursor.getColumnIndex(android.provider.MediaStore.Video.Media.DATE_MODIFIED)
+                val nameIdx = cursor.getColumnIndex(android.provider.MediaStore.Video.Media.DISPLAY_NAME)
+                var checked = 0
+                while (cursor.moveToNext() && checked < 100) {
+                    checked++
+                    if (dataIdx < 0 || modIdx < 0 || nameIdx < 0) continue
+                    val path = cursor.getString(dataIdx) ?: continue
+                    val isSentFolder = path.contains("/Sent/", ignoreCase = true) || path.contains("\\\\Sent\\\\", ignoreCase = true)
+                    if (isOutgoing != isSentFolder) continue
+
+                    val modMs = cursor.getLong(modIdx) * 1000L
+                    val diff = kotlin.math.abs(modMs - msgTimeMs)
+                    val displayName = cursor.getString(nameIdx) ?: continue
+
+                    if (diff <= 180_000L && diff < bestDiff) {
+                        bestDiff = diff
+                        bestName = displayName
+                    } else if (bestName == null && displayName.startsWith(datePrefix)) {
+                        bestName = displayName
+                    }
+                }
+            }
+            bestName
+        } catch (e: Exception) {
+            null
         }
     }
 

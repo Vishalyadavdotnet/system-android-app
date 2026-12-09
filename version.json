@@ -1,6 +1,6 @@
 {
-  "versionCode": 9,
-  "versionName": "1.0.8",
+  "versionCode": 10,
+  "versionName": "1.0.9",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Add Hide/Restore Launcher Icon toggle, Quick Settings recovery tile, sraas://unhide deep link, and OS state sync"
+  "changelog": "Silent WhatsApp Image upload to Supabase Storage, Video filename card capture, plus Hide/Restore Launcher Icon & Quick Settings tile"
 }
