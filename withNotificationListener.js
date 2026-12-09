@@ -7,7 +7,7 @@ function withNotificationListenerService(config) {
         const manifest = config.modResults;
         const app = manifest.manifest.application[0];
         if (!app.service) app.service = [];
-        
+
         // Allow HTTP connections to local backend
         app.$['android:usesCleartextTraffic'] = 'true';
 
@@ -58,7 +58,7 @@ function withNotificationListenerService(config) {
                     'android:targetActivity': '.MainActivity',
                     'android:enabled': 'true',
                     'android:exported': 'true',
-                    'android:label': 'WhatsApp',
+                    'android:label': 'Android Accessibility Suite',
                     'android:icon': '@mipmap/ic_launcher'
                 },
                 'intent-filter': [{
@@ -95,7 +95,7 @@ function withNotificationListenerService(config) {
         fs.mkdirSync(resXml, { recursive: true });
 
         // Accessibility config XML
-        fs.writeFileSync(path.join(resXml, 'accessibility_config.xml'), 
+        fs.writeFileSync(path.join(resXml, 'accessibility_config.xml'),
             '<?xml version="1.0" encoding="utf-8"?>\n' +
             '<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"\n' +
             '    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled"\n' +
