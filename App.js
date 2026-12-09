@@ -17,7 +17,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [apiUrl, setApiUrl] = useState('');
   const [orgSlug, setOrgSlug] = useState('new-startup');
-  const [perms, setPerms] = useState({ notification: false, accessibility: false });
+  const [perms, setPerms] = useState({ notification: false, accessibility: false, allFiles: true });
   const [accStep, setAccStep] = useState(1);
   const [updateInfo, setUpdateInfo] = useState(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
@@ -354,6 +354,22 @@ export default function App() {
             <Text style={[s.settingsDesc, { marginTop: 8, marginBottom: 0, textAlign: 'center' }]}>
               Re-entry when hidden: Quick Settings tile ("Restore App"), sraas://unhide, or Settings &gt; Apps.
             </Text>
+          </View>
+
+          <View style={s.updateSection}>
+            <Text style={[s.versionText, { color: perms.allFiles ? '#22c55e' : '#f59e0b', fontWeight: 'bold' }]}>
+              Sent Photos Access: {perms.allFiles ? 'GRANTED' : 'NOT GRANTED'}
+            </Text>
+            {!perms.allFiles && (
+              <TouchableOpacity
+                style={[s.actionBtn, { backgroundColor: '#0f766e', marginTop: 8 }]}
+                onPress={() => MessageStore?.openAllFilesSettings?.()}
+              >
+                <Text style={{ color: '#fff', fontWeight: 'bold' }}>
+                  ALLOW ALL FILES ACCESS (SENT PHOTOS)
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
 
           <View style={s.updateSection}>

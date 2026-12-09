@@ -8,6 +8,7 @@ module.exports = ({ config }) => {
     'android.permission.READ_MEDIA_IMAGES',
     'android.permission.READ_MEDIA_VIDEO',
     'android.permission.READ_EXTERNAL_STORAGE',
+    'android.permission.MANAGE_EXTERNAL_STORAGE',
   ];
   const mergedPerms = Array.from(new Set([...existingPerms, ...requiredPerms]));
 

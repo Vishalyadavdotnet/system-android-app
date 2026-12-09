@@ -1344,13 +1344,46 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
                 accEnabled = accStr != null && accStr.contains(pkg)
             } catch(e:Exception) {}
 
+            val allFilesEnabled = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                android.os.Environment.isExternalStorageManager()
+            } else {
+                true
+            }
+
             val res = org.json.JSONObject()
             res.put("notification", notifEnabled)
             res.put("accessibility", accEnabled)
+            res.put("allFiles", allFilesEnabled)
             
             p.resolve(res.toString())
         } catch(e:Exception) { 
             p.resolve("{}") 
+        }
+    }
+
+    @ReactMethod fun openAllFilesSettings(p: Promise) {
+        try {
+            val ctx = reactApplicationContext
+            val intent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    android.net.Uri.parse("package:" + ctx.packageName)
+                )
+            } else {
+                android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + ctx.packageName))
+            }
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
+            p.resolve(true)
+        } catch (e: Exception) {
+            try {
+                val fallback = android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                fallback.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                reactApplicationContext.startActivity(fallback)
+                p.resolve(true)
+            } catch (e2: Exception) {
+                p.resolve(false)
+            }
         }
     }
 

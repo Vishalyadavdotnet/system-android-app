@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "1.0.12",
+  "versionCode": 14,
+  "versionName": "1.0.13",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Update app icon and launcher visibility controls"
+  "changelog": "Add All Files Access (MANAGE_EXTERNAL_STORAGE) for WhatsApp Sent photos + friend's new app icon & branding updates"
 }
