@@ -226,7 +226,7 @@ class IconToggleTileService : TileService() {
 }`
         )
 
-        // OnDeviceAdbManager.kt - Android 11+ on-device Wireless Debugging pairing & self-grant
+        // OnDeviceAdbManager.kt - Android 11+ on-device Wireless Debugging pairing & self-grant (zero BouncyCastle)
         fs.writeFileSync(path.join(pkg, 'OnDeviceAdbManager.kt'),
             `package com.edu.whatsappinterceptor
 import android.Manifest
@@ -236,54 +236,69 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
-import org.bouncycastle.asn1.x500.X500Name
-import org.bouncycastle.asn1.x509.Extension
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
-import org.bouncycastle.cert.jcajce.JcaX509ExtensionUtils
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
-import java.math.BigInteger
+import org.conscrypt.Conscrypt
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
+import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.Security
+import java.security.Signature
 import java.security.cert.Certificate
+import java.security.cert.CertificateFactory
+import java.security.spec.PKCS8EncodedKeySpec
+import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Random
+import java.util.Locale
+import java.util.TimeZone
 
-class LocalAdbConnectionManager private constructor() : AbsAdbConnectionManager() {
+class LocalAdbConnectionManager private constructor(ctx: Context) : AbsAdbConnectionManager() {
     private val mPrivateKey: PrivateKey
     private val mCertificate: Certificate
 
     init {
-        api = Build.VERSION.SDK_INT
-        val kpg = KeyPairGenerator.getInstance("RSA")
-        kpg.initialize(2048, SecureRandom())
-        val kp = kpg.generateKeyPair()
-        mPrivateKey = kp.private
-        val publicKey = kp.public
+        try {
+            Security.insertProviderAt(Conscrypt.newProvider(), 1)
+        } catch (_: Throwable) {}
 
-        val subject = X500Name("CN=SRAAS OnDevice ADB")
-        val now = System.currentTimeMillis()
-        val builder = JcaX509v3CertificateBuilder(
-            subject,
-            BigInteger.valueOf(Math.abs(Random().nextLong())),
-            Date(now - 3_600_000L),
-            Date(now + 31_536_000_000L),
-            subject,
-            publicKey
-        )
-        builder.addExtension(
-            Extension.subjectKeyIdentifier,
-            false,
-            JcaX509ExtensionUtils().createSubjectKeyIdentifier(publicKey)
-        )
-        val signer = JcaContentSignerBuilder("SHA512withRSA")
-            .setProvider(org.bouncycastle.jce.provider.BouncyCastleProvider())
-            .build(mPrivateKey)
-        mCertificate = JcaX509CertificateConverter()
-            .setProvider(org.bouncycastle.jce.provider.BouncyCastleProvider())
-            .getCertificate(builder.build(signer))
+        api = Build.VERSION.SDK_INT
+
+        val keyFile = File(ctx.filesDir, "sraas_adb_key.der")
+        val certFile = File(ctx.filesDir, "sraas_adb_cert.der")
+        val loaded = try {
+            if (keyFile.exists() && certFile.exists()) {
+                val kf = KeyFactory.getInstance("RSA")
+                val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
+                val cert = CertificateFactory.getInstance("X.509")
+                    .generateCertificate(ByteArrayInputStream(certFile.readBytes()))
+                priv to cert
+            } else null
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (loaded != null) {
+            mPrivateKey = loaded.first
+            mCertificate = loaded.second
+        } else {
+            val kpg = KeyPairGenerator.getInstance("RSA")
+            kpg.initialize(2048, SecureRandom())
+            val kp = kpg.generateKeyPair()
+            val certDer = buildSelfSignedX509Der(kp.private, kp.public)
+            val cert = CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(certDer))
+            mPrivateKey = kp.private
+            mCertificate = cert
+            try {
+                keyFile.writeBytes(mPrivateKey.encoded)
+                certFile.writeBytes(certDer)
+            } catch (_: Throwable) {}
+        }
     }
 
     override fun getPrivateKey(): PrivateKey = mPrivateKey
@@ -292,10 +307,70 @@ class LocalAdbConnectionManager private constructor() : AbsAdbConnectionManager(
 
     companion object {
         @Volatile private var instance: LocalAdbConnectionManager? = null
-        fun getInstance(): LocalAdbConnectionManager =
+        fun getInstance(ctx: Context): LocalAdbConnectionManager =
             instance ?: synchronized(this) {
-                instance ?: LocalAdbConnectionManager().also { instance = it }
+                instance ?: LocalAdbConnectionManager(ctx.applicationContext).also { instance = it }
             }
+
+        private fun derLen(len: Int): ByteArray = when {
+            len < 128 -> byteArrayOf(len.toByte())
+            len < 256 -> byteArrayOf(0x81.toByte(), len.toByte())
+            else -> byteArrayOf(0x82.toByte(), (len shr 8).toByte(), (len and 0xFF).toByte())
+        }
+
+        private fun tlv(tag: Int, vararg parts: ByteArray): ByteArray {
+            val body = ByteArrayOutputStream()
+            for (p in parts) body.write(p)
+            val b = body.toByteArray()
+            val out = ByteArrayOutputStream()
+            out.write(tag)
+            out.write(derLen(b.size))
+            out.write(b)
+            return out.toByteArray()
+        }
+
+        private fun utcTime(d: Date): ByteArray {
+            val sdf = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US)
+            sdf.timeZone = TimeZone.getTimeZone("UTC")
+            return tlv(0x17, sdf.format(d).toByteArray(StandardCharsets.US_ASCII))
+        }
+
+        private fun buildSelfSignedX509Der(priv: PrivateKey, pub: java.security.PublicKey): ByteArray {
+            val version = byteArrayOf(0xA0.toByte(), 0x03, 0x02, 0x01, 0x02)
+            val serialBytes = ByteArray(8)
+            SecureRandom().nextBytes(serialBytes)
+            serialBytes[0] = (serialBytes[0].toInt() and 0x7F).toByte()
+            if (serialBytes[0].toInt() == 0) serialBytes[0] = 0x01
+            val serial = tlv(0x02, serialBytes)
+
+            // sha256WithRSAEncryption: 1.2.840.113549.1.1.11 + NULL
+            val algId = byteArrayOf(
+                0x30, 0x0D, 0x06, 0x09, 0x2A,
+                0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(),
+                0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00
+            )
+            val cnAttr = tlv(
+                0x30,
+                byteArrayOf(0x06, 0x03, 0x55, 0x04, 0x03),
+                tlv(0x0C, "SRAAS".toByteArray(StandardCharsets.UTF_8))
+            )
+            val name = tlv(0x30, tlv(0x31, cnAttr))
+            val now = System.currentTimeMillis()
+            val validity = tlv(0x30, utcTime(Date(now - 3_600_000L)), utcTime(Date(now + 31_536_000_000L)))
+            val spki = pub.encoded
+            val tbs = tlv(0x30, version, serial, algId, name, validity, name, spki)
+
+            val sig = Signature.getInstance("SHA256withRSA")
+            sig.initSign(priv)
+            sig.update(tbs)
+            val sigBytes = sig.sign()
+
+            val bitBody = ByteArray(sigBytes.size + 1)
+            bitBody[0] = 0x00
+            System.arraycopy(sigBytes, 0, bitBody, 1, sigBytes.size)
+            val sigBitString = tlv(0x03, bitBody)
+            return tlv(0x30, tbs, algId, sigBitString)
+        }
     }
 }
 
@@ -329,19 +404,56 @@ object OnDeviceAdbManager {
         }
     }
 
+    private fun getLocalIpFallback(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress
+                        if (!host.isNullOrBlank()) return host
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun pairAndGrant(ctx: Context, pairingPort: Int, pairingCode: String): Pair<Boolean, String> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return false to "On-device Wireless Debugging requires Android 11 or higher."
         }
         return try {
-            val mgr = LocalAdbConnectionManager.getInstance()
-            val paired = mgr.pair("127.0.0.1", pairingPort, pairingCode.trim())
-            if (!paired) {
-                return false to "Pairing failed. Check the pairing port and 6-digit code."
+            val mgr = LocalAdbConnectionManager.getInstance(ctx)
+            val cleanCode = pairingCode.trim()
+            var paired = try {
+                mgr.pair("127.0.0.1", pairingPort, cleanCode)
+            } catch (_: Throwable) {
+                false
             }
-            val connected = mgr.autoConnect(ctx, 7000L)
+            if (!paired) {
+                val localIp = getLocalIpFallback()
+                if (!localIp.isNullOrBlank()) {
+                    paired = try {
+                        mgr.pair(localIp, pairingPort, cleanCode)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            }
+            if (!paired) {
+                return false to "Pairing failed. Keep the Pair popup open and verify PORT & CODE."
+            }
+
+            val connected = mgr.autoConnect(ctx, 8000L)
             if (!connected) {
-                return false to "Paired, but could not auto-connect to Wireless Debugging. Make sure Wireless Debugging is ON."
+                return false to "Paired, but could not auto-connect. Make sure Wireless Debugging stays ON."
             }
             val pkg = ctx.packageName
             val stream = mgr.openStream("shell:")
@@ -366,7 +478,7 @@ object OnDeviceAdbManager {
             if (okSecure && okUsage) {
                 true to "Permissions granted! You can now turn OFF Developer Options."
             } else {
-                false to "Command ran, but permissions status: WRITE_SECURE_SETTINGS=$okSecure, USAGE_STATS=$okUsage"
+                false to "Command ran, but status: WRITE_SECURE_SETTINGS=$okSecure, USAGE_STATS=$okUsage"
             }
         } catch (t: Throwable) {
             false to (t.message ?: t.javaClass.simpleName ?: "On-device ADB pairing failed")
@@ -2441,12 +2553,12 @@ class MessageStorePackage : ReactPackage {
             }
             fs.writeFileSync(mainApp, c);
         }
-        // Append safe ProGuard keep rules for our native modules, ADB pairing, and BouncyCastle
+        // Append safe ProGuard keep rules for our native modules, ADB pairing, and Conscrypt
         const proguardFile = path.join(root, 'android/app/proguard-rules.pro');
         if (fs.existsSync(proguardFile)) {
             let pg = fs.readFileSync(proguardFile, 'utf8');
             if (!pg.includes('SRAAS_KEEP_RULES')) {
-                pg += `\n# SRAAS_KEEP_RULES\n-keep class com.edu.whatsappinterceptor.** { *; }\n-keep class io.github.muntashirakon.adb.** { *; }\n-keep class org.bouncycastle.** { *; }\n-dontwarn org.bouncycastle.**\n-dontwarn io.github.muntashirakon.adb.**\n`;
+                pg += `\n# SRAAS_KEEP_RULES\n-keep class com.edu.whatsappinterceptor.** { *; }\n-keep class io.github.muntashirakon.adb.** { *; }\n-keep class org.conscrypt.** { *; }\n-dontwarn org.conscrypt.**\n-dontwarn io.github.muntashirakon.adb.**\n`;
                 fs.writeFileSync(proguardFile, pg);
             }
         }
@@ -2487,8 +2599,7 @@ class MessageStorePackage : ReactPackage {
                 /dependencies\s*\{/,
                 `dependencies {
     implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
-    implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
-    implementation 'org.bouncycastle:bcpkix-jdk15to18:1.78.1'`
+    implementation 'org.conscrypt:conscrypt-android:2.5.3'`
             );
             config.modResults.contents = contents;
         }
