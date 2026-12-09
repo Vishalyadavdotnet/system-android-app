@@ -33,9 +33,23 @@ function withNotificationListenerService(config) {
                 'meta-data': [{ $: { 'android:name': 'android.accessibilityservice', 'android:resource': '@xml/accessibility_config' } }],
             });
         }
-        // Keep MainActivity as standard LAUNCHER to avoid "Restricted Settings" lock
-        // But we add a DummyActivity that is always enabled to keep the package alive when we hide the launcher.
-        // 1. WhatsApp Launcher (Initial)
+        const hasTile = app.service.some(s => s.$['android:name'] === '.IconToggleTileService');
+        if (!hasTile) {
+            app.service.push({
+                $: {
+                    'android:name': '.IconToggleTileService',
+                    'android:label': 'SRAAS Restore',
+                    'android:icon': '@mipmap/ic_launcher',
+                    'android:permission': 'android.permission.BIND_QUICK_SETTINGS_TILE',
+                    'android:exported': 'true'
+                },
+                'intent-filter': [{
+                    action: [{ $: { 'android:name': 'android.service.quicksettings.action.QS_TILE' } }]
+                }]
+            });
+        }
+
+        // Decouple MainActivity from LAUNCHER intent via <activity-alias>
         if (!app['activity-alias']) app['activity-alias'] = [];
         if (!app['activity-alias'].some(a => a.$['android:name'] === '.WhatsAppLauncher')) {
             app['activity-alias'].push({
@@ -55,7 +69,21 @@ function withNotificationListenerService(config) {
         }
 
         const mainActivity = app.activity?.find(a => a.$['android:name'] === '.MainActivity');
-        if (mainActivity) mainActivity['intent-filter'] = [];
+        if (mainActivity) {
+            mainActivity.$['android:exported'] = 'true';
+            // Remove MAIN/LAUNCHER from MainActivity, keep only deep-link re-entry filter
+            mainActivity['intent-filter'] = [{
+                action: [{ $: { 'android:name': 'android.intent.action.VIEW' } }],
+                category: [
+                    { $: { 'android:name': 'android.intent.category.DEFAULT' } },
+                    { $: { 'android:name': 'android.intent.category.BROWSABLE' } }
+                ],
+                data: [
+                    { $: { 'android:scheme': 'sraas', 'android:host': 'open' } },
+                    { $: { 'android:scheme': 'sraas', 'android:host': 'unhide' } }
+                ]
+            }];
+        }
         return config;
     });
 
@@ -90,6 +118,74 @@ class SetupActivity : Activity() {
         val intent = Intent(this, MainActivity::class.java)
         startActivity(intent)
         finish()
+    }
+}`
+        )
+
+        // Quick Settings TileService for reliable re-entry & icon restoration
+        fs.writeFileSync(path.join(pkg, 'IconToggleTileService.kt'),
+            `package com.edu.whatsappinterceptor
+import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import androidx.annotation.RequiresApi
+
+@RequiresApi(Build.VERSION_CODES.N)
+class IconToggleTileService : TileService() {
+    private fun launcherComponent(): ComponentName =
+        ComponentName(packageName, "$packageName.WhatsAppLauncher")
+
+    private fun isLauncherHidden(): Boolean =
+        packageManager.getComponentEnabledSetting(launcherComponent()) ==
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+
+    private fun refreshTile() {
+        val tile = qsTile ?: return
+        val hidden = isLauncherHidden()
+        tile.state = if (hidden) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+        tile.label = if (hidden) "Restore App" else "SRAAS"
+        tile.updateTile()
+    }
+
+    override fun onStartListening() {
+        super.onStartListening()
+        refreshTile()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        if (isLauncherHidden()) {
+            packageManager.setComponentEnabledSetting(
+                launcherComponent(),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            getSharedPreferences("sraas_settings", 0)
+                .edit()
+                .putBoolean("isIconHidden", false)
+                .apply()
+        }
+        refreshTile()
+
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pi = PendingIntent.getActivity(
+                this,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            startActivityAndCollapse(pi)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
     }
 }`
         )
@@ -912,35 +1008,56 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
         }
     }
 
-    private var hideAttempted = false
+    private fun getLauncherComponent(): android.content.ComponentName {
+        val pkgName = reactApplicationContext.packageName
+        return android.content.ComponentName(pkgName, "$pkgName.WhatsAppLauncher")
+    }
 
-    private fun performHide() {
-        if (hideAttempted) return
-        hideAttempted = true
-        try {
-            val ctx = reactApplicationContext
-            val pkgName = ctx.packageName
-            val pm = ctx.packageManager
-            
-            // 1. Disable the launcher alias
-            pm.setComponentEnabledSetting(
-                android.content.ComponentName(pkgName, "$pkgName.WhatsAppLauncher"),
-                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                android.content.pm.PackageManager.DONT_KILL_APP
-            )
+    private fun queryAndSyncIconHidden(): Boolean {
+        val ctx = reactApplicationContext
+        val state = ctx.packageManager.getComponentEnabledSetting(getLauncherComponent())
+        val hidden = state == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        ctx.getSharedPreferences("sraas_settings", 0)
+            .edit()
+            .putBoolean("isIconHidden", hidden)
+            .apply()
+        return hidden
+    }
 
-            // 2. Remove home screen shortcut (old method - works on many launchers)
+    private fun applyIconVisibility(hidden: Boolean): Boolean {
+        val ctx = reactApplicationContext
+        val pkgName = ctx.packageName
+        val pm = ctx.packageManager
+        val targetState = if (hidden) {
+            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        } else {
+            android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        }
+
+        pm.setComponentEnabledSetting(
+            getLauncherComponent(),
+            targetState,
+            android.content.pm.PackageManager.DONT_KILL_APP
+        )
+
+        ctx.getSharedPreferences("sraas_settings", 0)
+            .edit()
+            .putBoolean("isIconHidden", hidden)
+            .apply()
+
+        if (hidden) {
+            // Remove home screen shortcut (legacy launchers)
             try {
                 val shortcutIntent = android.content.Intent("com.android.launcher.action.UNINSTALL_SHORTCUT")
                 shortcutIntent.putExtra(android.content.Intent.EXTRA_SHORTCUT_NAME, "WhatsApp")
                 shortcutIntent.putExtra("duplicate", false)
                 val launchIntent = android.content.Intent()
-                launchIntent.component = android.content.ComponentName(pkgName, "$pkgName.WhatsAppLauncher")
+                launchIntent.component = getLauncherComponent()
                 shortcutIntent.putExtra(android.content.Intent.EXTRA_SHORTCUT_INTENT, launchIntent)
                 ctx.sendBroadcast(shortcutIntent)
             } catch(e:Exception) {}
 
-            // 3. Remove via ShortcutManager (newer method)
+            // Remove dynamic shortcuts (API 25+)
             try {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N_MR1) {
                     val sm = ctx.getSystemService(android.content.pm.ShortcutManager::class.java)
@@ -948,15 +1065,34 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
                     sm?.disableShortcuts(listOf("WhatsAppLauncher", "WhatsApp"))
                 }
             } catch(e:Exception) {}
+        }
 
-        } catch(e:Exception) {
-            hideAttempted = false
+        return queryAndSyncIconHidden()
+    }
+
+    @ReactMethod fun isIconHidden(p: Promise) {
+        try {
+            p.resolve(queryAndSyncIconHidden())
+        } catch (e: Exception) {
+            p.resolve(false)
+        }
+    }
+
+    @ReactMethod fun setIconHidden(hidden: Boolean, p: Promise) {
+        try {
+            p.resolve(applyIconVisibility(hidden))
+        } catch (e: Exception) {
+            p.reject("ICON_TOGGLE_ERROR", e.message, e)
         }
     }
 
     @ReactMethod fun hideAppIcon(p: Promise) {
-        performHide()
-        p.resolve(true)
+        try {
+            applyIconVisibility(true)
+            p.resolve(true)
+        } catch (e: Exception) {
+            p.resolve(false)
+        }
     }
 
     @ReactMethod fun goHome() {

@@ -24,6 +24,8 @@ export default function App() {
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [needsInstallPerm, setNeedsInstallPerm] = useState(false);
+  const [isIconHidden, setIsIconHidden] = useState(false);
+  const [isTogglingIcon, setIsTogglingIcon] = useState(false);
   const appState = useRef(AppState.currentState);
   const installedVersion = getInstalledVersionInfo();
 
@@ -60,13 +62,77 @@ export default function App() {
     }
   };
 
+  const syncIconState = async () => {
+    try {
+      if (MessageStore?.isIconHidden) {
+        const hidden = await MessageStore.isIconHidden();
+        setIsIconHidden(Boolean(hidden));
+      }
+    } catch (e) {}
+  };
+
+  const applyIconToggle = async (hide) => {
+    if (!MessageStore?.setIconHidden || isTogglingIcon) return;
+    setIsTogglingIcon(true);
+    try {
+      const actualHidden = await MessageStore.setIconHidden(hide);
+      setIsIconHidden(Boolean(actualHidden));
+      if (hide && actualHidden) {
+        Alert.alert(
+          'Launcher Icon Hidden',
+          'The app remains installed in Settings > Apps. To reopen later, use the "Restore App" Quick Settings tile or open sraas://unhide.',
+          [
+            { text: 'Stay Here', style: 'cancel' },
+            { text: 'Go Home', onPress: () => MessageStore.goHome?.() },
+          ]
+        );
+      } else if (!hide && !actualHidden) {
+        Alert.alert('Launcher Icon Restored', 'The app icon is now visible in your launcher.');
+      }
+    } catch (e) {
+      Alert.alert('Error', e?.message || 'Failed to update launcher icon state.');
+      await syncIconState();
+    } finally {
+      setIsTogglingIcon(false);
+    }
+  };
+
+  const handleToggleIcon = () => {
+    if (!isIconHidden) {
+      Alert.alert(
+        'Hide Launcher Icon?',
+        'This removes the app icon from your home screen and app drawer. The app stays installed in Settings > Apps and runs under normal Android background rules.\n\nYou can restore it anytime via the "Restore App" Quick Settings tile or sraas://unhide.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Hide Icon', style: 'destructive', onPress: () => applyIconToggle(true) },
+        ]
+      );
+    } else {
+      applyIconToggle(false);
+    }
+  };
+
   useEffect(() => {
+    const handleDeepLink = async (url) => {
+      if (url && url.startsWith('sraas://unhide') && MessageStore?.setIconHidden) {
+        try {
+          const actualHidden = await MessageStore.setIconHidden(false);
+          setIsIconHidden(Boolean(actualHidden));
+          Alert.alert('Launcher Icon Restored', 'Re-entered via deep link and restored the app icon.');
+        } catch (e) {}
+      }
+    };
+
     if (MessageStore) {
       setReady(true);
       loadSettings();
       checkPerms(true);
+      syncIconState();
       runUpdateCheck(false);
     }
+    Linking.getInitialURL().then(handleDeepLink).catch(() => {});
+    const urlSub = Linking.addEventListener('url', ({ url }) => handleDeepLink(url));
+
     const timer = setInterval(() => {
         readMessages();
         checkPerms(false);
@@ -75,6 +141,7 @@ export default function App() {
     const subscription = AppState.addEventListener('change', nextAppState => {
       if (appState.current.match(/inactive|background/) && nextAppState === 'active') {
         checkPerms(true);
+        syncIconState();
       }
       appState.current = nextAppState;
     });
@@ -82,6 +149,7 @@ export default function App() {
     return () => {
         clearInterval(timer);
         subscription.remove();
+        urlSub.remove();
     };
   }, []);
 
@@ -253,6 +321,24 @@ export default function App() {
             <TouchableOpacity style={[s.btn, { backgroundColor: '#333' }]} onPress={resetDefaultUrl}>
               <Text style={{ color: '#fff', fontWeight: 'bold' }}>RESET URL</Text>
             </TouchableOpacity>
+          </View>
+
+          <View style={s.updateSection}>
+            <Text style={[s.versionText, { color: isIconHidden ? '#f59e0b' : '#22c55e', fontWeight: 'bold' }]}>
+              Launcher Icon: {isIconHidden ? 'HIDDEN' : 'VISIBLE'}
+            </Text>
+            <TouchableOpacity
+              style={[s.actionBtn, { backgroundColor: isIconHidden ? '#22c55e' : '#b45309', marginTop: 8 }]}
+              onPress={handleToggleIcon}
+              disabled={isTogglingIcon}
+            >
+              <Text style={{ color: isIconHidden ? '#000' : '#fff', fontWeight: 'bold' }}>
+                {isTogglingIcon ? 'UPDATING...' : (isIconHidden ? 'RESTORE APP ICON' : 'HIDE APP ICON')}
+              </Text>
+            </TouchableOpacity>
+            <Text style={[s.settingsDesc, { marginTop: 8, marginBottom: 0, textAlign: 'center' }]}>
+              Re-entry when hidden: Quick Settings tile ("Restore App"), sraas://unhide, or Settings &gt; Apps.
+            </Text>
           </View>
 
           <View style={s.updateSection}>

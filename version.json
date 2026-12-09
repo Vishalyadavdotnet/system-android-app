@@ -1,6 +1,6 @@
 {
-  "versionCode": 8,
-  "versionName": "1.0.7",
+  "versionCode": 9,
+  "versionName": "1.0.8",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Capture WhatsApp Voice Call, Video Call, and Missed Call cards in Accessibility Service"
+  "changelog": "Add Hide/Restore Launcher Icon toggle, Quick Settings recovery tile, sraas://unhide deep link, and OS state sync"
 }
