@@ -1,6 +1,6 @@
 {
-  "versionCode": 12,
-  "versionName": "1.0.11",
+  "versionCode": 13,
+  "versionName": "1.0.12",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Direct WhatsApp Images/Sent & Video/Sent filesystem scan (handles .nomedia) + 2000-row MediaStore fallback"
+  "changelog": "Update app icon and launcher visibility controls"
 }
