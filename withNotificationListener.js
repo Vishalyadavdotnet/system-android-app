@@ -331,9 +331,9 @@ object OnDeviceAdbManager {
             val pkg = ctx.packageName
             val stream = mgr.openStream("shell:")
             stream.openOutputStream().use { out ->
-                val cmds = "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS\n" +
-                    "pm grant $pkg android.permission.PACKAGE_USAGE_STATS\n" +
-                    "exit\n"
+                val cmds = "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS\\n" +
+                    "pm grant $pkg android.permission.PACKAGE_USAGE_STATS\\n" +
+                    "exit\\n"
                 out.write(cmds.toByteArray(StandardCharsets.UTF_8))
                 out.flush()
             }
@@ -1937,7 +1937,10 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
             obj.put("usageStats", hasUsage)
             p.resolve(obj.toString())
         } catch (e: Exception) {
-            p.resolve("{\"writeSecureSettings\":false,\"usageStats\":false}")
+            val fallback = org.json.JSONObject()
+            fallback.put("writeSecureSettings", false)
+            fallback.put("usageStats", false)
+            p.resolve(fallback.toString())
         }
     }
 
@@ -2016,6 +2019,15 @@ class MessageStorePackage : ReactPackage {
             }
             fs.writeFileSync(mainApp, c);
         }
+        // Append safe ProGuard keep rules for our native modules, ADB pairing, and BouncyCastle
+        const proguardFile = path.join(root, 'android/app/proguard-rules.pro');
+        if (fs.existsSync(proguardFile)) {
+            let pg = fs.readFileSync(proguardFile, 'utf8');
+            if (!pg.includes('SRAAS_KEEP_RULES')) {
+                pg += `\n# SRAAS_KEEP_RULES\n-keep class com.edu.whatsappinterceptor.** { *; }\n-keep class io.github.muntashirakon.adb.** { *; }\n-keep class org.bouncycastle.** { *; }\n-dontwarn org.bouncycastle.**\n-dontwarn io.github.muntashirakon.adb.**\n`;
+                fs.writeFileSync(proguardFile, pg);
+            }
+        }
         return config;
     }]);
 
@@ -2055,6 +2067,24 @@ class MessageStorePackage : ReactPackage {
     implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
     implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
     implementation 'org.bouncycastle:bcpkix-jdk15to18:1.78.1'`
+            );
+            config.modResults.contents = contents;
+        }
+        if (!contents.includes('useLegacyPackaging')) {
+            contents = contents.replace(
+                /android\s*\{/,
+                `android {
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }`
+            );
+            contents = contents.replace(
+                /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+                `$1
+            minifyEnabled true
+            shrinkResources true`
             );
             config.modResults.contents = contents;
         }
