@@ -88,6 +88,16 @@ export default function App() {
     } catch (e) {}
   };
 
+  const handleStartPairingNotification = async () => {
+    try {
+      if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+        await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+      }
+      await MessageStore?.showPairingNotification?.();
+      MessageStore?.openDeveloperSettings?.();
+    } catch (e) {}
+  };
+
   const handleSelfGrant = async () => {
     if (!MessageStore?.pairAndGrantPermissions || isPairingAdb) return;
     setIsPairingAdb(true);
@@ -408,11 +418,14 @@ export default function App() {
             {!(guardStatus.writeSecureSettings && guardStatus.usageStats) && (
               <>
                 <TouchableOpacity
-                  style={[s.actionBtn, { backgroundColor: '#333', marginBottom: 8 }]}
-                  onPress={() => MessageStore?.openDeveloperSettings?.()}
+                  style={[s.actionBtn, { backgroundColor: '#1d4ed8', marginBottom: 8 }]}
+                  onPress={handleStartPairingNotification}
                 >
-                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>1. OPEN DEVELOPER OPTIONS</Text>
+                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>1. SHOW PAIRING NOTIFICATION &amp; OPEN DEV OPTIONS</Text>
                 </TouchableOpacity>
+                <Text style={[s.settingsDesc, { marginBottom: 8, textAlign: 'center' }]}>
+                  In Wireless Debugging → Pair with code (like 39583 &amp; 265084), swipe down notification shade and reply &quot;39583 265084&quot; WITHOUT closing the pairing popup (or use Split Screen below).
+                </Text>
                 <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
                   <TextInput
                     style={[s.input, { flex: 1, fontSize: 14, padding: 10 }]}

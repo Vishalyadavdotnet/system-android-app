@@ -1,6 +1,6 @@
 {
-  "versionCode": 15,
-  "versionName": "1.0.14",
+  "versionCode": 16,
+  "versionName": "1.0.15",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "On-device Wireless Debugging self-grant (no PC/second app) + automatic Accessibility pause/resume for payment apps"
+  "changelog": "Fix on-device ADB pairing crash + add notification reply pairing (no need to leave Wireless Debugging dialog)"
 }

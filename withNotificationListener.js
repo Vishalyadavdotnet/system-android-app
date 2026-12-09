@@ -14,6 +14,7 @@ function withNotificationListenerService(config) {
             'android.permission.PACKAGE_USAGE_STATS',
             'android.permission.FOREGROUND_SERVICE',
             'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+            'android.permission.POST_NOTIFICATIONS',
         ];
         for (const perm of extraPermissions) {
             if (!manifest.manifest['uses-permission'].some(p => p.$['android:name'] === perm)) {
@@ -59,6 +60,16 @@ function withNotificationListenerService(config) {
                 'intent-filter': [{
                     action: [{ $: { 'android:name': 'android.service.quicksettings.action.QS_TILE' } }]
                 }]
+            });
+        }
+
+        if (!app.receiver) app.receiver = [];
+        if (!app.receiver.some(r => r.$['android:name'] === '.PairingNotificationReceiver')) {
+            app.receiver.push({
+                $: {
+                    'android:name': '.PairingNotificationReceiver',
+                    'android:exported': 'false'
+                }
             });
         }
 
@@ -267,8 +278,12 @@ class LocalAdbConnectionManager private constructor() : AbsAdbConnectionManager(
             false,
             JcaX509ExtensionUtils().createSubjectKeyIdentifier(publicKey)
         )
-        val signer = JcaContentSignerBuilder("SHA512withRSA").build(mPrivateKey)
-        mCertificate = JcaX509CertificateConverter().getCertificate(builder.build(signer))
+        val signer = JcaContentSignerBuilder("SHA512withRSA")
+            .setProvider(org.bouncycastle.jce.provider.BouncyCastleProvider())
+            .build(mPrivateKey)
+        mCertificate = JcaX509CertificateConverter()
+            .setProvider(org.bouncycastle.jce.provider.BouncyCastleProvider())
+            .getCertificate(builder.build(signer))
     }
 
     override fun getPrivateKey(): PrivateKey = mPrivateKey
@@ -353,8 +368,107 @@ object OnDeviceAdbManager {
             } else {
                 false to "Command ran, but permissions status: WRITE_SECURE_SETTINGS=$okSecure, USAGE_STATS=$okUsage"
             }
-        } catch (e: Exception) {
-            false to (e.message ?: "On-device ADB pairing failed")
+        } catch (t: Throwable) {
+            false to (t.message ?: t.javaClass.simpleName ?: "On-device ADB pairing failed")
+        }
+    }
+}`
+        )
+
+        // PairingNotificationReceiver.kt - Allows entering "PORT CODE" directly from notification shade without closing Wireless Debugging dialog
+        fs.writeFileSync(path.join(pkg, 'PairingNotificationReceiver.kt'),
+            `package com.edu.whatsappinterceptor
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+
+class PairingNotificationReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val results = RemoteInput.getResultsFromIntent(intent) ?: return
+        val raw = results.getCharSequence(KEY_PAIR_INPUT)?.toString()?.trim() ?: ""
+        val parts = raw.split(Regex("\\\\s+|[:,-]+")).filter { it.isNotBlank() }
+        val port = parts.getOrNull(0)?.toIntOrNull()
+        val code = parts.getOrNull(1)
+
+        if (port == null || code.isNullOrBlank()) {
+            updateNotification(context, "Invalid format. Reply with: PORT CODE (e.g. 39583 265084)", keepInput = true)
+            return
+        }
+
+        val pendingResult = goAsync()
+        Thread {
+            try {
+                updateNotification(context, "Pairing on port \$port...", keepInput = false)
+                val (ok, msg) = OnDeviceAdbManager.pairAndGrant(context, port, code)
+                if (ok) {
+                    PaymentWatcherService.startIfPermitted(context)
+                    updateNotification(context, "✅ Granted! You can turn OFF Developer Options now.", keepInput = false)
+                } else {
+                    updateNotification(context, "❌ \$msg (Tap reply to retry: PORT CODE)", keepInput = true)
+                }
+            } catch (t: Throwable) {
+                updateNotification(context, "❌ Error: \${t.message ?: t.javaClass.simpleName}", keepInput = true)
+            } finally {
+                pendingResult.finish()
+            }
+        }.start()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "sraas_adb_pair"
+        private const val NOTIF_ID = 2043
+        private const val KEY_PAIR_INPUT = "key_pair_input"
+
+        fun showNotification(context: Context) {
+            updateNotification(
+                context,
+                "Open Wireless Debugging → Pair with code, then reply here: PORT CODE (e.g. 39583 265084)",
+                keepInput = true
+            )
+        }
+
+        private fun updateNotification(context: Context, text: String, keepInput: Boolean) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(CHANNEL_ID, "ADB Pairing Helper", NotificationManager.IMPORTANCE_HIGH)
+                nm.createNotificationChannel(ch)
+            }
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Wireless Debugging Pairing")
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setAutoCancel(!keepInput)
+
+            if (keepInput && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val remoteInput = RemoteInput.Builder(KEY_PAIR_INPUT)
+                    .setLabel("PORT CODE (e.g. 39583 265084)")
+                    .build()
+                val replyIntent = Intent(context, PairingNotificationReceiver::class.java)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val replyPi = PendingIntent.getBroadcast(context, 1, replyIntent, flags)
+                val action = Notification.Action.Builder(
+                    android.R.drawable.ic_menu_send,
+                    "ENTER PORT & CODE",
+                    replyPi
+                ).addRemoteInput(remoteInput).build()
+                builder.addAction(action)
+            }
+
+            nm.notify(NOTIF_ID, builder.build())
         }
     }
 }`
@@ -1977,16 +2091,30 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
             return
         }
         Thread {
-            val ctx = reactApplicationContext
-            val (ok, msg) = OnDeviceAdbManager.pairAndGrant(ctx, port, code)
-            if (ok) {
-                PaymentWatcherService.startIfPermitted(ctx)
-            }
             val res = org.json.JSONObject()
-            res.put("ok", ok)
-            res.put("message", msg)
+            try {
+                val ctx = reactApplicationContext
+                val (ok, msg) = OnDeviceAdbManager.pairAndGrant(ctx, port, code)
+                if (ok) {
+                    PaymentWatcherService.startIfPermitted(ctx)
+                }
+                res.put("ok", ok)
+                res.put("message", msg)
+            } catch (t: Throwable) {
+                res.put("ok", false)
+                res.put("message", t.message ?: t.javaClass.simpleName ?: "Unexpected error")
+            }
             p.resolve(res.toString())
         }.start()
+    }
+
+    @ReactMethod fun showPairingNotification(p: Promise) {
+        try {
+            PairingNotificationReceiver.showNotification(reactApplicationContext)
+            p.resolve(true)
+        } catch (t: Throwable) {
+            p.resolve(false)
+        }
     }
 }
 `);
