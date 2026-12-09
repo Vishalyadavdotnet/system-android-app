@@ -1,6 +1,6 @@
 {
-  "versionCode": 11,
-  "versionName": "1.0.10",
+  "versionCode": 12,
+  "versionName": "1.0.11",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "ID-free WhatsApp photo & video row detection + auto media permission prompt"
+  "changelog": "Direct WhatsApp Images/Sent & Video/Sent filesystem scan (handles .nomedia) + 2000-row MediaStore fallback"
 }

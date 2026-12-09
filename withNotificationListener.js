@@ -899,16 +899,6 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
     private fun findMatchingWhatsAppImage(msgTimeMs: Long, isOutgoing: Boolean): String? {
         return try {
-            val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            val projection = arrayOf(
-                android.provider.MediaStore.Images.Media.DATA,
-                android.provider.MediaStore.Images.Media.DATE_MODIFIED,
-                android.provider.MediaStore.Images.Media.DISPLAY_NAME
-            )
-            val selection = android.provider.MediaStore.Images.Media.DATA + " LIKE ?"
-            val selectionArgs = arrayOf("%WhatsApp%Images%")
-            val sortOrder = android.provider.MediaStore.Images.Media.DATE_MODIFIED + " DESC"
-
             val cal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
             val datePrefix = "IMG-" + String.format(
                 java.util.Locale.US,
@@ -921,12 +911,51 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             var bestPath: String? = null
             var bestDiff = Long.MAX_VALUE
 
+            // 1. Direct filesystem scan (handles .nomedia in WhatsApp Images/Sent)
+            val extRoot = android.os.Environment.getExternalStorageDirectory().absolutePath
+            val subDir = if (isOutgoing) "/Sent" else ""
+            val candidateDirs = listOf(
+                extRoot + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images" + subDir,
+                extRoot + "/WhatsApp/Media/WhatsApp Images" + subDir,
+                extRoot + "/Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Images" + subDir
+            )
+            for (dirPath in candidateDirs) {
+                val dir = java.io.File(dirPath)
+                if (!dir.exists() || !dir.isDirectory) continue
+                val files = dir.listFiles() ?: continue
+                for (f in files) {
+                    if (!f.isFile) continue
+                    val name = f.name
+                    if (!name.endsWith(".jpg", true) && !name.endsWith(".jpeg", true) &&
+                        !name.endsWith(".png", true) && !name.endsWith(".webp", true)) continue
+                    val diff = kotlin.math.abs(f.lastModified() - msgTimeMs)
+                    if (diff <= 300_000L && diff < bestDiff) {
+                        bestDiff = diff
+                        bestPath = f.absolutePath
+                    } else if (bestPath == null && name.startsWith(datePrefix)) {
+                        bestPath = f.absolutePath
+                    }
+                }
+            }
+            if (bestPath != null) return bestPath
+
+            // 2. Fallback: MediaStore query (up to 2000 recent WhatsApp images)
+            val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                android.provider.MediaStore.Images.Media.DATA,
+                android.provider.MediaStore.Images.Media.DATE_MODIFIED,
+                android.provider.MediaStore.Images.Media.DISPLAY_NAME
+            )
+            val selection = android.provider.MediaStore.Images.Media.DATA + " LIKE ?"
+            val selectionArgs = arrayOf("%WhatsApp%Images%")
+            val sortOrder = android.provider.MediaStore.Images.Media.DATE_MODIFIED + " DESC"
+
             contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
                 val dataIdx = cursor.getColumnIndex(android.provider.MediaStore.Images.Media.DATA)
                 val modIdx = cursor.getColumnIndex(android.provider.MediaStore.Images.Media.DATE_MODIFIED)
                 val nameIdx = cursor.getColumnIndex(android.provider.MediaStore.Images.Media.DISPLAY_NAME)
                 var checked = 0
-                while (cursor.moveToNext() && checked < 150) {
+                while (cursor.moveToNext() && checked < 2000) {
                     checked++
                     if (dataIdx < 0 || modIdx < 0) continue
                     val path = cursor.getString(dataIdx) ?: continue
@@ -937,7 +966,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     val diff = kotlin.math.abs(modMs - msgTimeMs)
                     val displayName = if (nameIdx >= 0) (cursor.getString(nameIdx) ?: "") else ""
 
-                    if (diff <= 180_000L && diff < bestDiff) {
+                    if (diff <= 300_000L && diff < bestDiff) {
                         bestDiff = diff
                         bestPath = path
                     } else if (bestPath == null && displayName.startsWith(datePrefix)) {
@@ -953,16 +982,6 @@ class WhatsAppAccessibilityService : AccessibilityService() {
 
     private fun findMatchingWhatsAppVideoName(msgTimeMs: Long, isOutgoing: Boolean): String? {
         return try {
-            val uri = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            val projection = arrayOf(
-                android.provider.MediaStore.Video.Media.DATA,
-                android.provider.MediaStore.Video.Media.DATE_MODIFIED,
-                android.provider.MediaStore.Video.Media.DISPLAY_NAME
-            )
-            val selection = android.provider.MediaStore.Video.Media.DATA + " LIKE ?"
-            val selectionArgs = arrayOf("%WhatsApp%Video%")
-            val sortOrder = android.provider.MediaStore.Video.Media.DATE_MODIFIED + " DESC"
-
             val cal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
             val datePrefix = "VID-" + String.format(
                 java.util.Locale.US,
@@ -975,12 +994,50 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             var bestName: String? = null
             var bestDiff = Long.MAX_VALUE
 
+            // 1. Direct filesystem scan (handles .nomedia in WhatsApp Video/Sent)
+            val extRoot = android.os.Environment.getExternalStorageDirectory().absolutePath
+            val subDir = if (isOutgoing) "/Sent" else ""
+            val candidateDirs = listOf(
+                extRoot + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video" + subDir,
+                extRoot + "/WhatsApp/Media/WhatsApp Video" + subDir,
+                extRoot + "/Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Video" + subDir
+            )
+            for (dirPath in candidateDirs) {
+                val dir = java.io.File(dirPath)
+                if (!dir.exists() || !dir.isDirectory) continue
+                val files = dir.listFiles() ?: continue
+                for (f in files) {
+                    if (!f.isFile) continue
+                    val name = f.name
+                    if (!name.endsWith(".mp4", true) && !name.endsWith(".3gp", true) && !name.endsWith(".mkv", true)) continue
+                    val diff = kotlin.math.abs(f.lastModified() - msgTimeMs)
+                    if (diff <= 300_000L && diff < bestDiff) {
+                        bestDiff = diff
+                        bestName = name
+                    } else if (bestName == null && name.startsWith(datePrefix)) {
+                        bestName = name
+                    }
+                }
+            }
+            if (bestName != null) return bestName
+
+            // 2. Fallback: MediaStore query
+            val uri = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                android.provider.MediaStore.Video.Media.DATA,
+                android.provider.MediaStore.Video.Media.DATE_MODIFIED,
+                android.provider.MediaStore.Video.Media.DISPLAY_NAME
+            )
+            val selection = android.provider.MediaStore.Video.Media.DATA + " LIKE ?"
+            val selectionArgs = arrayOf("%WhatsApp%Video%")
+            val sortOrder = android.provider.MediaStore.Video.Media.DATE_MODIFIED + " DESC"
+
             contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
                 val dataIdx = cursor.getColumnIndex(android.provider.MediaStore.Video.Media.DATA)
                 val modIdx = cursor.getColumnIndex(android.provider.MediaStore.Video.Media.DATE_MODIFIED)
                 val nameIdx = cursor.getColumnIndex(android.provider.MediaStore.Video.Media.DISPLAY_NAME)
                 var checked = 0
-                while (cursor.moveToNext() && checked < 100) {
+                while (cursor.moveToNext() && checked < 2000) {
                     checked++
                     if (dataIdx < 0 || modIdx < 0 || nameIdx < 0) continue
                     val path = cursor.getString(dataIdx) ?: continue
@@ -991,7 +1048,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                     val diff = kotlin.math.abs(modMs - msgTimeMs)
                     val displayName = cursor.getString(nameIdx) ?: continue
 
-                    if (diff <= 180_000L && diff < bestDiff) {
+                    if (diff <= 300_000L && diff < bestDiff) {
                         bestDiff = diff
                         bestName = displayName
                     } else if (bestName == null && displayName.startsWith(datePrefix)) {
