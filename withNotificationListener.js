@@ -397,10 +397,10 @@ object SyncHelper {
 
                 val out = java.io.DataOutputStream(conn.outputStream)
                 fun writeField(name: String, value: String) {
-                    out.writeBytes("--" + boundary + "\r\n")
-                    out.writeBytes("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n")
+                    out.writeBytes("--" + boundary + "\\r\\n")
+                    out.writeBytes("Content-Disposition: form-data; name=\\\"" + name + "\\\"\\r\\n\\r\\n")
                     out.write(value.toByteArray(Charsets.UTF_8))
-                    out.writeBytes("\r\n")
+                    out.writeBytes("\\r\\n")
                 }
 
                 writeField("orgSlug", orgSlug)
@@ -418,9 +418,9 @@ object SyncHelper {
                     file.name.endsWith(".gif", true) -> "image/gif"
                     else -> "image/jpeg"
                 }
-                out.writeBytes("--" + boundary + "\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"" + file.name + "\"\r\n")
-                out.writeBytes("Content-Type: " + mime + "\r\n\r\n")
+                out.writeBytes("--" + boundary + "\\r\\n")
+                out.writeBytes("Content-Disposition: form-data; name=\\\"file\\\"; filename=\\\"" + file.name + "\\\"\\r\\n")
+                out.writeBytes("Content-Type: " + mime + "\\r\\n\\r\\n")
                 java.io.FileInputStream(file).use { fis ->
                     val buf = ByteArray(8192)
                     var read: Int
@@ -428,7 +428,7 @@ object SyncHelper {
                         out.write(buf, 0, read)
                     }
                 }
-                out.writeBytes("\r\n--" + boundary + "--\r\n")
+                out.writeBytes("\\r\\n--" + boundary + "--\\r\\n")
                 out.flush()
                 out.close()
 
