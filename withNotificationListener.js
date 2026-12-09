@@ -784,11 +784,8 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                         isValidMessage(it.text)
                 }
 
-                // 4a. Check if this row is a WhatsApp Video or Photo/Image bubble
-                val videoDurNode = findNodeById(row, "com.whatsapp:id/video_duration")
-                val isVideoRow = desc.contains("video", ignoreCase = true) || videoDurNode != null
-                val videoDurationText = videoDurNode?.text?.toString()?.trim()
-                if (videoDurNode != null && videoDurNode !== row) videoDurNode.recycle()
+                // 4a. Check if this row is a WhatsApp Video or Photo/Image bubble (ID-free + child-node scan)
+                val (isVideoRow, hasImageChild, videoDurationText) = inspectMediaRow(row)
 
                 if (isVideoRow && docNode == null) {
                     val isOutVid = isRowOutgoing(row, msgNode, textNodes, desc)
@@ -808,8 +805,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 }
 
                 val hasImageBubble = !isVideoRow && (
-                    findNodeById(row, "com.whatsapp:id/image") != null ||
-                    findNodeById(row, "com.whatsapp:id/thumb") != null ||
+                    hasImageChild ||
                     desc.contains("photo", ignoreCase = true) ||
                     desc.contains("image", ignoreCase = true)
                 )
@@ -861,6 +857,44 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 row.recycle()
             }
         }
+    }
+
+    private fun inspectMediaRow(rootRow: AccessibilityNodeInfo): Triple<Boolean, Boolean, String?> {
+        var isVideo = false
+        var isImage = false
+        var duration: String? = null
+        val rect = android.graphics.Rect()
+
+        fun walk(node: AccessibilityNodeInfo) {
+            val vid = node.viewIdResourceName?.lowercase() ?: ""
+            val nd = node.contentDescription?.toString()?.lowercase() ?: ""
+            val cls = node.className?.toString() ?: ""
+
+            if (vid.contains("video") || nd.contains("video") || nd.contains("play video")) {
+                isVideo = true
+            }
+            if (vid.contains("video_duration")) {
+                val t = node.text?.toString()?.trim()
+                if (!t.isNullOrEmpty()) duration = t
+            }
+            if (vid.contains("image") || vid.contains("thumb") || nd.contains("photo") || nd.contains("image")) {
+                isImage = true
+            }
+            if (cls == "android.widget.ImageView") {
+                node.getBoundsInScreen(rect)
+                if (rect.width() >= 180 && rect.height() >= 180) {
+                    isImage = true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+                child.recycle()
+            }
+        }
+
+        walk(rootRow)
+        return Triple(isVideo, isImage, duration)
     }
 
     private fun findMatchingWhatsAppImage(msgTimeMs: Long, isOutgoing: Boolean): String? {

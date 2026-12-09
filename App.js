@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { StyleSheet, Text, View, ScrollView, TouchableOpacity, StatusBar, Linking, TextInput, Alert, NativeModules, AppState, Modal, ActivityIndicator } from 'react-native';
+import { StyleSheet, Text, View, ScrollView, TouchableOpacity, StatusBar, Linking, TextInput, Alert, NativeModules, AppState, Modal, ActivityIndicator, PermissionsAndroid, Platform } from 'react-native';
 import {
   checkForAppUpdates,
   downloadAndInstallUpdate,
@@ -112,6 +112,20 @@ export default function App() {
     }
   };
 
+  const requestMediaPermissions = async () => {
+    if (Platform.OS !== 'android') return;
+    try {
+      const apiLevel = Number(Platform.Version) || 0;
+      const permsToReq = apiLevel >= 33
+        ? [
+            PermissionsAndroid.PERMISSIONS.READ_MEDIA_IMAGES,
+            PermissionsAndroid.PERMISSIONS.READ_MEDIA_VIDEO,
+          ]
+        : [PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE];
+      await PermissionsAndroid.requestMultiple(permsToReq.filter(Boolean));
+    } catch (e) {}
+  };
+
   useEffect(() => {
     const handleDeepLink = async (url) => {
       if (url && url.startsWith('sraas://unhide') && MessageStore?.setIconHidden) {
@@ -127,6 +141,7 @@ export default function App() {
       setReady(true);
       loadSettings();
       checkPerms(true);
+      requestMediaPermissions();
       syncIconState();
       runUpdateCheck(false);
     }
