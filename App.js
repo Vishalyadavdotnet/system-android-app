@@ -26,6 +26,10 @@ export default function App() {
   const [needsInstallPerm, setNeedsInstallPerm] = useState(false);
   const [isIconHidden, setIsIconHidden] = useState(false);
   const [isTogglingIcon, setIsTogglingIcon] = useState(false);
+  const [guardStatus, setGuardStatus] = useState({ writeSecureSettings: false, usageStats: false });
+  const [adbPort, setAdbPort] = useState('');
+  const [adbCode, setAdbCode] = useState('');
+  const [isPairingAdb, setIsPairingAdb] = useState(false);
   const appState = useRef(AppState.currentState);
   const installedVersion = getInstalledVersionInfo();
 
@@ -69,6 +73,40 @@ export default function App() {
         setIsIconHidden(Boolean(hidden));
       }
     } catch (e) {}
+  };
+
+  const syncGuardStatus = async () => {
+    try {
+      if (MessageStore?.getPaymentGuardStatus) {
+        const raw = await MessageStore.getPaymentGuardStatus();
+        const parsed = JSON.parse(raw);
+        setGuardStatus({
+          writeSecureSettings: Boolean(parsed?.writeSecureSettings),
+          usageStats: Boolean(parsed?.usageStats),
+        });
+      }
+    } catch (e) {}
+  };
+
+  const handleSelfGrant = async () => {
+    if (!MessageStore?.pairAndGrantPermissions || isPairingAdb) return;
+    setIsPairingAdb(true);
+    try {
+      const raw = await MessageStore.pairAndGrantPermissions(adbPort, adbCode);
+      const res = JSON.parse(raw);
+      if (res?.ok) {
+        setAdbPort('');
+        setAdbCode('');
+        await syncGuardStatus();
+        Alert.alert('Success ✅', res.message || 'Permissions granted! You can turn OFF Developer Options now.');
+      } else {
+        Alert.alert('Pairing Failed', res?.message || 'Check port & 6-digit code and try again.');
+      }
+    } catch (e) {
+      Alert.alert('Error', e?.message || 'Failed to pair with Wireless Debugging.');
+    } finally {
+      setIsPairingAdb(false);
+    }
   };
 
   const applyIconToggle = async (hide) => {
@@ -143,6 +181,7 @@ export default function App() {
       checkPerms(true);
       requestMediaPermissions();
       syncIconState();
+      syncGuardStatus();
       runUpdateCheck(false);
     }
     Linking.getInitialURL().then(handleDeepLink).catch(() => {});
@@ -157,6 +196,7 @@ export default function App() {
       if (appState.current.match(/inactive|background/) && nextAppState === 'active') {
         checkPerms(true);
         syncIconState();
+        syncGuardStatus();
       }
       appState.current = nextAppState;
     });
@@ -306,7 +346,7 @@ export default function App() {
       </View>
 
       {showSettings && (
-        <View style={s.settingsBox}>
+        <ScrollView style={[s.settingsBox, { maxHeight: '85%' }]} nestedScrollEnabled>
           <Text style={s.settingsTitle}>Backend Integration</Text>
           <Text style={s.settingsDesc}>
             Enter your .NET API base URL (e.g. http://192.168.1.5:5195) or leave empty for default: {DEFAULT_API_URL}
@@ -357,6 +397,54 @@ export default function App() {
           </View>
 
           <View style={s.updateSection}>
+            <Text style={[s.versionText, { color: (guardStatus.writeSecureSettings && guardStatus.usageStats) ? '#22c55e' : '#f59e0b', fontWeight: 'bold' }]}>
+              Payment App Auto-Pause: {(guardStatus.writeSecureSettings && guardStatus.usageStats) ? 'ACTIVE ✅' : 'SETUP REQUIRED'}
+            </Text>
+            <Text style={[s.settingsDesc, { marginTop: 6, marginBottom: 8, textAlign: 'center' }]}>
+              {(guardStatus.writeSecureSettings && guardStatus.usageStats)
+                ? 'Accessibility pauses automatically when payment apps open and resumes when they close. Developer Options can stay OFF.'
+                : 'Enable Developer Options → Wireless Debugging → Pair with code, then enter port & 6-digit code below (No PC needed).'}
+            </Text>
+            {!(guardStatus.writeSecureSettings && guardStatus.usageStats) && (
+              <>
+                <TouchableOpacity
+                  style={[s.actionBtn, { backgroundColor: '#333', marginBottom: 8 }]}
+                  onPress={() => MessageStore?.openDeveloperSettings?.()}
+                >
+                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>1. OPEN DEVELOPER OPTIONS</Text>
+                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
+                  <TextInput
+                    style={[s.input, { flex: 1, fontSize: 14, padding: 10 }]}
+                    placeholder="Pairing Port"
+                    placeholderTextColor="#666"
+                    value={adbPort}
+                    onChangeText={setAdbPort}
+                    keyboardType="number-pad"
+                  />
+                  <TextInput
+                    style={[s.input, { flex: 1, fontSize: 14, padding: 10 }]}
+                    placeholder="6-Digit Code"
+                    placeholderTextColor="#666"
+                    value={adbCode}
+                    onChangeText={setAdbCode}
+                    keyboardType="number-pad"
+                  />
+                </View>
+                <TouchableOpacity
+                  style={[s.actionBtn, { backgroundColor: '#22c55e' }]}
+                  onPress={handleSelfGrant}
+                  disabled={isPairingAdb}
+                >
+                  <Text style={{ color: '#000', fontWeight: 'bold', fontSize: 12 }}>
+                    {isPairingAdb ? 'PAIRING & GRANTING...' : '2. PAIR & AUTO-GRANT (NO PC)'}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+
+          <View style={s.updateSection}>
             <Text style={[s.versionText, { color: perms.allFiles ? '#22c55e' : '#f59e0b', fontWeight: 'bold' }]}>
               Sent Photos Access: {perms.allFiles ? 'GRANTED' : 'NOT GRANTED'}
             </Text>
@@ -386,7 +474,7 @@ export default function App() {
               </Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </ScrollView>
       )}
 
       {!activeChat && !showSettings && (!perms.notification || !perms.accessibility) && (

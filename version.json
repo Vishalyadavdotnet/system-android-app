@@ -1,6 +1,6 @@
 {
-  "versionCode": 14,
-  "versionName": "1.0.13",
+  "versionCode": 15,
+  "versionName": "1.0.14",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Add All Files Access (MANAGE_EXTERNAL_STORAGE) for WhatsApp Sent photos + friend's new app icon & branding updates"
+  "changelog": "On-device Wireless Debugging self-grant (no PC/second app) + automatic Accessibility pause/resume for payment apps"
 }
