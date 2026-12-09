@@ -1,6 +1,6 @@
 {
-  "versionCode": 16,
-  "versionName": "1.0.15",
+  "versionCode": 19,
+  "versionName": "1.0.18",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Fix on-device ADB pairing crash + add notification reply pairing (no need to leave Wireless Debugging dialog)"
+  "changelog": "Extract Instagram Reel creator handles & render clickable Reel/Creator links in Dashboard"
 }

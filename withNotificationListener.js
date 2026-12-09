@@ -136,7 +136,7 @@ function withNotificationListenerService(config) {
             '<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"\n' +
             '    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled"\n' +
             '    android:accessibilityFeedbackType="feedbackGeneric"\n' +
-            '    android:packageNames="com.whatsapp,com.whatsapp.w4b"\n' +
+            '    android:packageNames="com.whatsapp,com.whatsapp.w4b,com.instagram.android"\n' +
             '    android:notificationTimeout="100"\n' +
             '    android:canRetrieveWindowContent="true" />\n'
         );
@@ -747,7 +747,7 @@ object SyncHelper {
         return if (raw.isNotEmpty()) raw else DEFAULT_ORG_SLUG
     }
 
-    fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis()): Boolean {
+    fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis(), platform: String = "whatsapp"): Boolean {
         try {
             val prefs = context.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
@@ -755,13 +755,16 @@ object SyncHelper {
             val len = arr.length()
             val normChat = chat.trim()
             val normMsg = message.trim()
+            val normPlatform = platform.trim().lowercase()
             val newCal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
             val newHour = newCal.get(java.util.Calendar.HOUR_OF_DAY)
             val newMin = newCal.get(java.util.Calendar.MINUTE)
             val prevCal = java.util.Calendar.getInstance()
             for (i in 0 until len) {
                 val obj = arr.getJSONObject(i)
-                if (obj.optString("chat").trim().equals(normChat, ignoreCase = true) &&
+                val prevPlatform = obj.optString("platform", "whatsapp").trim().lowercase()
+                if (prevPlatform == normPlatform &&
+                    obj.optString("chat").trim().equals(normChat, ignoreCase = true) &&
                     obj.optString("message").trim() == normMsg) {
                     val prevTime = obj.optLong("time", 0L)
                     if (prevTime == 0L || kotlin.math.abs(msgTimeMs - prevTime) <= DEDUP_WINDOW_MS) {
@@ -788,20 +791,23 @@ object SyncHelper {
         message: String,
         isOutgoing: Boolean = false,
         replyToContent: String? = null,
-        timeOverrideMs: Long? = null
+        timeOverrideMs: Long? = null,
+        platform: String = "whatsapp"
     ) {
         val cleanChat = chat.trim()
         val cleanSender = sender.trim()
         val cleanMsg = message.trim()
+        val cleanPlatform = platform.trim().lowercase().ifEmpty { "whatsapp" }
         if (cleanMsg.isEmpty()) return
         val msgTime = timeOverrideMs ?: System.currentTimeMillis()
-        if (isDuplicate(context, cleanChat, cleanSender, cleanMsg, msgTime)) return
+        if (isDuplicate(context, cleanChat, cleanSender, cleanMsg, msgTime, cleanPlatform)) return
         val appCtx = context.applicationContext
         try {
             val prefs = appCtx.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
             val arr = try { JSONArray(existing) } catch (e: Exception) { JSONArray() }
             val obj = JSONObject()
+            obj.put("platform", cleanPlatform)
             obj.put("chat", cleanChat)
             obj.put("sender", cleanSender)
             obj.put("message", cleanMsg)
@@ -814,7 +820,7 @@ object SyncHelper {
             while (arr.length() > 500) arr.remove(0)
             prefs.edit().putString("messages", arr.toString()).apply()
 
-            syncSingleMessage(appCtx, cleanChat, cleanSender, cleanMsg, msgTime, isOutgoing, replyToContent)
+            syncSingleMessage(appCtx, cleanChat, cleanSender, cleanMsg, msgTime, isOutgoing, replyToContent, cleanPlatform)
         } catch (e: Exception) {
             Log.e(TAG, "saveMessage failed", e)
         }
@@ -827,7 +833,8 @@ object SyncHelper {
         message: String,
         time: Long,
         isOutgoing: Boolean,
-        replyToContent: String?
+        replyToContent: String?,
+        platform: String = "whatsapp"
     ) {
         syncExecutor.execute {
             try {
@@ -843,6 +850,7 @@ object SyncHelper {
                 conn.doOutput = true
 
                 val msgObj = JSONObject()
+                msgObj.put("platform", platform)
                 msgObj.put("chat", chat.trim())
                 msgObj.put("sender", sender.trim())
                 msgObj.put("message", message.trim())
@@ -856,6 +864,7 @@ object SyncHelper {
                 arr.put(msgObj)
 
                 val payload = JSONObject()
+                payload.put("platform", platform)
                 payload.put("messages", arr)
                 payload.put("org_slug", orgSlug)
 
@@ -979,7 +988,11 @@ class NotificationService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
-        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
+        val platform = when (pkg) {
+            "com.whatsapp", "com.whatsapp.w4b" -> "whatsapp"
+            "com.instagram.android" -> "instagram"
+            else -> return
+        }
         try {
             val extras = sbn.notification?.extras ?: return
             val title = extras.getString("android.title") ?: "Unknown"
@@ -987,9 +1000,20 @@ class NotificationService : NotificationListenerService() {
             val titleLower = title.trim().lowercase()
             val textLower = text.trim().lowercase()
             if (titleLower == "whatsapp" ||
+                titleLower == "instagram" ||
                 textLower.startsWith("checking for new ") ||
                 textLower.contains("incoming call") ||
                 titleLower.endsWith("- incoming call")) {
+                return
+            }
+            if (platform == "instagram" && (
+                textLower.contains("liked your") ||
+                textLower.contains("started following you") ||
+                textLower.contains("requested to follow") ||
+                textLower.contains("is live now") ||
+                textLower.contains("posted a photo") ||
+                textLower.contains("posted a video") ||
+                textLower.contains("shared a reel"))) {
                 return
             }
             val postTime = if (sbn.postTime > 0L) sbn.postTime else System.currentTimeMillis()
@@ -1005,7 +1029,7 @@ class NotificationService : NotificationListenerService() {
                             rawSender.equals("Me", ignoreCase = true)
                         val sender = if (isOut) "You" else (rawSender ?: title)
                         if (msgText.isNotEmpty()) {
-                            SyncHelper.saveMessage(applicationContext, title, sender, msgText, isOut, null, postTime)
+                            SyncHelper.saveMessage(applicationContext, title, sender, msgText, isOut, null, postTime, platform)
                         }
                     }
                 }
@@ -1015,11 +1039,11 @@ class NotificationService : NotificationListenerService() {
                     for (l in lines) {
                         val lineText = l.toString()
                         if (lineText.isNotEmpty()) {
-                            SyncHelper.saveMessage(applicationContext, title, title, lineText, false, null, postTime)
+                            SyncHelper.saveMessage(applicationContext, title, title, lineText, false, null, postTime, platform)
                         }
                     }
                 } else if (text.isNotEmpty()) {
-                    SyncHelper.saveMessage(applicationContext, title, title, text, false, null, postTime)
+                    SyncHelper.saveMessage(applicationContext, title, title, text, false, null, postTime, platform)
                 }
             }
         } catch (e: Exception) {
@@ -1030,6 +1054,266 @@ class NotificationService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {}
 }
 `
+        );
+
+        // Dedicated Instagram DM Accessibility Parser (keeps WhatsApp parser 100% isolated)
+        fs.writeFileSync(path.join(pkg, 'InstagramChatParser.kt'),
+            `package com.edu.whatsappinterceptor
+import android.content.Context
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+
+object InstagramChatParser {
+    private val igNoise = setOf(
+        "instagram", "message...", "send message", "reply", "react", "seen",
+        "seen just now", "delivered", "active now", "today", "yesterday",
+        "search", "audio call", "video call", "like", "heart", "camera",
+        "gallery", "voice message", "sticker", "gif", "more", "view profile",
+        "follow", "following", "message", "reel", "reels"
+    )
+
+    private data class IgNodeInfo(val text: String, val desc: String, val viewId: String, val rect: Rect)
+
+    fun parse(root: AccessibilityNodeInfo, ctx: Context) {
+        val rootRect = Rect()
+        root.getBoundsInScreen(rootRect)
+        val w = rootRect.width()
+        val h = rootRect.height()
+        if (w <= 0 || h <= 0) return
+
+        if (!hasComposerInput(root, h)) return
+
+        val chatName = extractChatName(root, w, h)
+        if (chatName.isBlank()) return
+
+        val listNode = findMessageList(root, h) ?: return
+        try {
+            val childCount = listNode.childCount
+            for (i in 0 until childCount) {
+                val row = listNode.getChild(i) ?: continue
+                try {
+                    val nodes = mutableListOf<IgNodeInfo>()
+                    collectRowNodes(row, nodes)
+                    if (nodes.isEmpty()) continue
+
+                    val textItems = nodes.filter { it.text.isNotBlank() && !isNoiseText(it.text) }
+                    val descs = nodes.map { it.desc.trim() }.filter { it.isNotBlank() }
+                    val hasReelSignal = nodes.any {
+                        val idLow = it.viewId.lowercase()
+                        val dLow = it.desc.lowercase()
+                        val tLow = it.text.lowercase()
+                        idLow.contains("reel") || idLow.contains("clips") || idLow.contains("share_media") ||
+                            dLow.contains("reel") || dLow.contains("clip") || dLow.contains("video by") ||
+                            tLow.contains("sent a reel") || tLow.contains("shared a reel")
+                    }
+
+                    // Check if any direct Instagram URL was sent as text or contentDescription
+                    val urlRegex = Regex("https?://(?:www\\\\.)?instagram\\\\.com/[^\\\\s]+", RegexOption.IGNORE_CASE)
+                    val urlFromText = textItems.firstNotNullOfOrNull { urlRegex.find(it.text)?.value }
+                    val urlFromDesc = descs.firstNotNullOfOrNull { urlRegex.find(it)?.value }
+                    val directUrl = urlFromText ?: urlFromDesc
+                    if (directUrl != null) {
+                        val anchorRect = textItems.firstOrNull { it.text.contains("instagram.com/", true) }?.rect
+                            ?: nodes.firstOrNull { it.desc.contains("instagram.com/", true) }?.rect
+                            ?: Rect(0, 0, w, 0)
+                        val isOut = isBubbleOutgoing(anchorRect, w)
+                        val sender = if (isOut) "You" else chatName
+                        SyncHelper.saveMessage(ctx, chatName, sender, directUrl.trim(), isOut, null, null, "instagram")
+                        continue
+                    }
+
+                    if (hasReelSignal) {
+                        val rects = nodes.map { it.rect }.filter { it.width() > 0 && it.height() > 0 }
+                        val avgCx = if (rects.isNotEmpty()) rects.map { it.centerX() }.average().toFloat() else (w / 2f)
+                        val minL = rects.minOfOrNull { it.left } ?: 0
+                        val maxR = rects.maxOfOrNull { it.right } ?: w
+                        val isOut = avgCx > w * 0.54f || (minL > w * 0.22f && maxR > w * 0.88f)
+                        val sender = if (isOut) "You" else chatName
+                        val detailParts = textItems.map { it.text.trim() }.distinct()
+                        val descFallback = descs.firstOrNull {
+                            val low = it.lowercase()
+                            low.contains("reel") || low.contains("clip") || low.contains("by ")
+                        }
+                        val handleFromDesc = descFallback?.let {
+                            Regex("(?:by|from)\\\\s+@?([a-zA-Z0-9._]{2,30})", RegexOption.IGNORE_CASE).find(it)?.groupValues?.getOrNull(1)
+                        }
+                        val firstToken = detailParts.firstOrNull()?.removePrefix("@")
+                        val creatorHandle = when {
+                            firstToken != null && Regex("^[a-zA-Z0-9._]{2,30}$").matches(firstToken) -> firstToken
+                            !handleFromDesc.isNullOrBlank() -> handleFromDesc
+                            else -> null
+                        }
+                        val restCaption = detailParts.filterNot { it.removePrefix("@") == creatorHandle }.joinToString(" • ")
+                        val summary = when {
+                            creatorHandle != null && restCaption.isNotBlank() -> "[REEL] @$creatorHandle • $restCaption".take(200)
+                            creatorHandle != null -> "[REEL] @$creatorHandle"
+                            detailParts.isNotEmpty() -> "[REEL] " + detailParts.joinToString(" • ").take(180)
+                            !descFallback.isNullOrBlank() -> "[REEL] " + descFallback.take(180)
+                            else -> "[REEL] Shared Instagram Reel"
+                        }
+                        SyncHelper.saveMessage(ctx, chatName, sender, summary, isOut, null, null, "instagram")
+                        continue
+                    }
+
+                    for (item in textItems) {
+                        val t = item.text.trim()
+                        if (isCenteredDivider(item.rect, w, t)) continue
+                        val isOut = isBubbleOutgoing(item.rect, w)
+                        val sender = if (isOut) "You" else chatName
+                        SyncHelper.saveMessage(ctx, chatName, sender, t, isOut, null, null, "instagram")
+                    }
+                } finally {
+                    row.recycle()
+                }
+            }
+        } finally {
+            if (listNode !== root) listNode.recycle()
+        }
+    }
+
+    private fun isBubbleOutgoing(r: Rect, w: Int): Boolean {
+        return r.centerX() > w * 0.55f || (r.left > w * 0.22f && r.right > w * 0.88f)
+    }
+
+    private fun isCenteredDivider(r: Rect, w: Int, text: String): Boolean {
+        val centered = kotlin.math.abs(r.centerX() - (w / 2f)) < w * 0.12f
+        if (!centered) return false
+        val low = text.lowercase()
+        return low.startsWith("today") || low.startsWith("yesterday") ||
+            Regex("^(mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\\\\b.*\\\\d{1,2}:\\\\d{2}", RegexOption.IGNORE_CASE).containsMatchIn(low)
+    }
+
+    private fun hasComposerInput(node: AccessibilityNodeInfo, screenHeight: Int): Boolean {
+        val cls = node.className?.toString() ?: ""
+        if (cls.contains("EditText", ignoreCase = true)) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.top >= screenHeight * 0.72f) {
+                val hint = (node.hintText?.toString() ?: node.text?.toString() ?: "").lowercase()
+                val id = (node.viewIdResourceName ?: "").lowercase()
+                if (hint.contains("message") || hint.contains("reply") || id.contains("composer") || id.contains("thread")) {
+                    return true
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            val found = hasComposerInput(c, screenHeight)
+            c.recycle()
+            if (found) return true
+        }
+        return false
+    }
+
+    private fun findByIds(node: AccessibilityNodeInfo, ids: List<String>): String? {
+        val vid = node.viewIdResourceName
+        if (vid != null && ids.any { vid.equals(it, ignoreCase = true) }) {
+            val t = node.text?.toString()?.trim()
+            if (!t.isNullOrBlank()) return t
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            val res = findByIds(c, ids)
+            c.recycle()
+            if (!res.isNullOrBlank()) return res
+        }
+        return null
+    }
+
+    private fun extractChatName(root: AccessibilityNodeInfo, w: Int, h: Int): String {
+        val idMatch = findByIds(
+            root,
+            listOf(
+                "com.instagram.android:id/thread_title",
+                "com.instagram.android:id/header_title",
+                "com.instagram.android:id/action_bar_title"
+            )
+        )
+        if (!idMatch.isNullOrBlank() && !igNoise.contains(idMatch.lowercase())) {
+            return idMatch
+        }
+
+        val headerTexts = mutableListOf<IgNodeInfo>()
+        collectHeaderTexts(root, w, h, headerTexts)
+        headerTexts.sortBy { it.rect.top }
+        for (item in headerTexts) {
+            val t = item.text.trim()
+            val low = t.lowercase()
+            if (t.isNotEmpty() &&
+                !igNoise.contains(low) &&
+                !low.startsWith("active ") &&
+                !low.startsWith("seen ") &&
+                !low.contains("typing")) {
+                return t
+            }
+        }
+        return "Instagram Chat"
+    }
+
+    private fun collectHeaderTexts(node: AccessibilityNodeInfo, w: Int, h: Int, out: MutableList<IgNodeInfo>) {
+        val cls = node.className?.toString() ?: ""
+        if (cls.contains("TextView", ignoreCase = true)) {
+            val txt = node.text?.toString()?.trim()
+            if (!txt.isNullOrEmpty()) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.top in 0..(h * 0.16).toInt() && r.left > (w * 0.10).toInt() && r.right < (w * 0.78).toInt()) {
+                    out.add(IgNodeInfo(txt, "", node.viewIdResourceName ?: "", r))
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            collectHeaderTexts(c, w, h, out)
+            c.recycle()
+        }
+    }
+
+    private fun findMessageList(node: AccessibilityNodeInfo, h: Int): AccessibilityNodeInfo? {
+        val cls = node.className?.toString() ?: ""
+        if ((cls.contains("RecyclerView", ignoreCase = true) || cls.contains("ListView", ignoreCase = true)) && node.childCount > 0) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.height() > h * 0.35f) return node
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            val found = findMessageList(c, h)
+            if (found != null) {
+                if (found !== c) c.recycle()
+                return found
+            }
+            c.recycle()
+        }
+        return null
+    }
+
+    private fun collectRowNodes(node: AccessibilityNodeInfo, out: MutableList<IgNodeInfo>) {
+        val cls = node.className?.toString() ?: ""
+        val txt = if (cls.contains("TextView", ignoreCase = true)) (node.text?.toString()?.trim() ?: "") else ""
+        val desc = node.contentDescription?.toString()?.trim() ?: ""
+        val vid = node.viewIdResourceName ?: ""
+        if (txt.isNotEmpty() || desc.isNotEmpty() || vid.contains("reel", true) || vid.contains("clips", true)) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            out.add(IgNodeInfo(txt, desc, vid, r))
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            collectRowNodes(c, out)
+            c.recycle()
+        }
+    }
+
+    private fun isNoiseText(text: String): Boolean {
+        if (text.isBlank()) return true
+        val low = text.lowercase()
+        if (igNoise.contains(low)) return true
+        if (low.startsWith("seen ") || low.startsWith("active ")) return true
+        if (Regex("^\\\\d{1,2}:\\\\d{2}(\\\\s*(am|pm))?$", RegexOption.IGNORE_CASE).matches(text)) return true
+        return false
+    }
+}`
         );
 
         // Accessibility Service - highly resilient heuristic parser
@@ -1061,6 +1345,16 @@ class WhatsAppAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
+        if (pkg == "com.instagram.android") {
+            try {
+                val root = rootInActiveWindow ?: return
+                InstagramChatParser.parse(root, applicationContext)
+                root.recycle()
+            } catch (e: Exception) {
+                Log.e("SRAAS_ACC", "Instagram accessibility error", e)
+            }
+            return
+        }
         if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") return
         try {
             val root = rootInActiveWindow ?: return
