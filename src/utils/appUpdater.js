@@ -5,11 +5,21 @@ import * as IntentLauncher from 'expo-intent-launcher';
 
 const { MessageStore } = NativeModules;
 
-export const GITHUB_OWNER = 'Vishalyadavdotnet';
-export const GITHUB_REPO = 'system-android-app';
-export const VERSION_JSON_URL = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/main/version.json`;
-
+const DEFAULT_BACKEND_ORIGIN = 'https://system-task-b6ra.onrender.com';
 const EXPECTED_PACKAGE_ID = 'com.edu.whatsappinterceptor';
+
+async function resolveVersionJsonUrl() {
+  try {
+    if (MessageStore?.getApiUrl) {
+      const raw = (await MessageStore.getApiUrl()) || '';
+      const cleaned = raw.trim().replace(/\/+$/, '').replace(/\/api\/webhooks\/whatsapp\/sync$/i, '');
+      if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) {
+        return `${cleaned}/api/app/version`;
+      }
+    }
+  } catch {}
+  return `${DEFAULT_BACKEND_ORIGIN}/api/app/version`;
+}
 
 export function getInstalledVersionInfo() {
   return {
@@ -38,7 +48,8 @@ export async function checkForAppUpdates({ isManual = false } = {}) {
   }
 
   try {
-    const response = await fetch(`${VERSION_JSON_URL}?t=${Date.now()}`, {
+    const versionUrl = await resolveVersionJsonUrl();
+    const response = await fetch(`${versionUrl}?t=${Date.now()}`, {
       headers: {
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         Pragma: 'no-cache',
