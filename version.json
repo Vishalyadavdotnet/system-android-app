@@ -1,6 +1,6 @@
 {
-  "versionCode": 21,
-  "versionName": "1.0.20",
+  "versionCode": 22,
+  "versionName": "1.0.21",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Client-side HD image compression (>350KB -> 1280px JPEG) and WhatsApp Images/Private folder scan"
+  "changelog": "Fix pm grant ADB shell execution, add separate 1. PORT / 2. CODE notification buttons, and Retry Grant"
 }

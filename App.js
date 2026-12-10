@@ -119,6 +119,25 @@ export default function App() {
     }
   };
 
+  const handleRetryGrant = async () => {
+    if (!MessageStore?.retryGrantPermissions || isPairingAdb) return;
+    setIsPairingAdb(true);
+    try {
+      const raw = await MessageStore.retryGrantPermissions();
+      const res = JSON.parse(raw);
+      if (res?.ok) {
+        await syncGuardStatus();
+        Alert.alert('Success ✅', res.message || 'Permissions granted! You can turn OFF Developer Options now.');
+      } else {
+        Alert.alert('Grant Failed', res?.message || 'Make sure Wireless Debugging and "Disable permission monitoring" are ON.');
+      }
+    } catch (e) {
+      Alert.alert('Error', e?.message || 'Retry grant failed.');
+    } finally {
+      setIsPairingAdb(false);
+    }
+  };
+
   const applyIconToggle = async (hide) => {
     if (!MessageStore?.setIconHidden || isTogglingIcon) return;
     setIsTogglingIcon(true);
@@ -410,10 +429,13 @@ export default function App() {
             <Text style={[s.versionText, { color: (guardStatus.writeSecureSettings && guardStatus.usageStats) ? '#22c55e' : '#f59e0b', fontWeight: 'bold' }]}>
               Payment App Auto-Pause: {(guardStatus.writeSecureSettings && guardStatus.usageStats) ? 'ACTIVE ✅' : 'SETUP REQUIRED'}
             </Text>
-            <Text style={[s.settingsDesc, { marginTop: 6, marginBottom: 8, textAlign: 'center' }]}>
+            <Text style={[s.settingsDesc, { marginTop: 4, marginBottom: 6, textAlign: 'center' }]}>
+              Secure Settings: {guardStatus.writeSecureSettings ? 'OK ✅' : 'Missing'} | Usage Stats: {guardStatus.usageStats ? 'OK ✅' : 'Missing'}
+            </Text>
+            <Text style={[s.settingsDesc, { marginTop: 2, marginBottom: 8, textAlign: 'center' }]}>
               {(guardStatus.writeSecureSettings && guardStatus.usageStats)
                 ? 'Accessibility pauses automatically when payment apps open and resumes when they close. Developer Options can stay OFF.'
-                : 'Enable Developer Options → Wireless Debugging → Pair with code, then enter port & 6-digit code below (No PC needed).'}
+                : 'OnePlus/Oppo/Realme: Turn ON "Disable permission monitoring" at bottom of Developer Options, enable Wireless Debugging, then pair below.'}
             </Text>
             {!(guardStatus.writeSecureSettings && guardStatus.usageStats) && (
               <>
@@ -421,36 +443,51 @@ export default function App() {
                   style={[s.actionBtn, { backgroundColor: '#1d4ed8', marginBottom: 8 }]}
                   onPress={handleStartPairingNotification}
                 >
-                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>1. SHOW PAIRING NOTIFICATION &amp; OPEN DEV OPTIONS</Text>
+                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>1. SHOW NOTIFICATION &amp; OPEN DEV OPTIONS</Text>
                 </TouchableOpacity>
                 <Text style={[s.settingsDesc, { marginBottom: 8, textAlign: 'center' }]}>
-                  In Wireless Debugging → Pair with code (like 39583 &amp; 265084), swipe down notification shade and reply &quot;39583 265084&quot; WITHOUT closing the pairing popup (or use Split Screen below).
+                  In Wireless Debugging → Pair with code, swipe down notification &amp; tap &quot;1. PORT&quot; and &quot;2. CODE&quot; separately (no space needed), or use Split Screen below:
                 </Text>
                 <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
-                  <TextInput
-                    style={[s.input, { flex: 1, fontSize: 14, padding: 10 }]}
-                    placeholder="Pairing Port"
-                    placeholderTextColor="#666"
-                    value={adbPort}
-                    onChangeText={setAdbPort}
-                    keyboardType="number-pad"
-                  />
-                  <TextInput
-                    style={[s.input, { flex: 1, fontSize: 14, padding: 10 }]}
-                    placeholder="6-Digit Code"
-                    placeholderTextColor="#666"
-                    value={adbCode}
-                    onChangeText={setAdbCode}
-                    keyboardType="number-pad"
-                  />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: '#aaa', fontSize: 11, marginBottom: 4 }}>Pairing Port</Text>
+                    <TextInput
+                      style={[s.input, { fontSize: 14, padding: 10 }]}
+                      placeholder="e.g. 39061"
+                      placeholderTextColor="#666"
+                      value={adbPort}
+                      onChangeText={setAdbPort}
+                      keyboardType="number-pad"
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: '#aaa', fontSize: 11, marginBottom: 4 }}>6-Digit Pairing Code</Text>
+                    <TextInput
+                      style={[s.input, { fontSize: 14, padding: 10 }]}
+                      placeholder="e.g. 243774"
+                      placeholderTextColor="#666"
+                      value={adbCode}
+                      onChangeText={setAdbCode}
+                      keyboardType="number-pad"
+                    />
+                  </View>
                 </View>
                 <TouchableOpacity
-                  style={[s.actionBtn, { backgroundColor: '#22c55e' }]}
+                  style={[s.actionBtn, { backgroundColor: '#22c55e', marginBottom: 8 }]}
                   onPress={handleSelfGrant}
                   disabled={isPairingAdb}
                 >
                   <Text style={{ color: '#000', fontWeight: 'bold', fontSize: 12 }}>
-                    {isPairingAdb ? 'PAIRING & GRANTING...' : '2. PAIR & AUTO-GRANT (NO PC)'}
+                    {isPairingAdb ? 'PAIRING & GRANTING...' : '2. PAIR & AUTO-GRANT (SPLIT SCREEN)'}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.actionBtn, { backgroundColor: '#333' }]}
+                  onPress={handleRetryGrant}
+                  disabled={isPairingAdb}
+                >
+                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 11 }}>
+                    RETRY GRANT (IF ALREADY PAIRED)
                   </Text>
                 </TouchableOpacity>
               </>

@@ -425,6 +425,59 @@ object OnDeviceAdbManager {
         }
     }
 
+    private fun executeGrants(mgr: LocalAdbConnectionManager, ctx: Context): Pair<Boolean, String> {
+        val pkg = ctx.packageName
+        val cmd = "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS 2>&1; " +
+            "pm grant $pkg android.permission.PACKAGE_USAGE_STATS 2>&1; " +
+            "appops set $pkg GET_USAGE_STATS allow 2>&1"
+        val stream = mgr.openStream("shell:$cmd")
+        val output = StringBuilder()
+        try {
+            stream.openInputStream().use { inp ->
+                val buf = ByteArray(1024)
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    output.append(String(buf, 0, n, StandardCharsets.UTF_8))
+                }
+            }
+        } catch (_: Throwable) {}
+        try { stream.close() } catch (_: Throwable) {}
+        try { mgr.disconnect() } catch (_: Throwable) {}
+
+        val okSecure = hasWriteSecureSettings(ctx)
+        val okUsage = hasUsageStats(ctx)
+        if (okSecure && okUsage) {
+            return true to "Permissions granted! You can now turn OFF Developer Options."
+        }
+        val outStr = output.toString().trim()
+        val hint = if (outStr.contains("SecurityException", ignoreCase = true) ||
+            outStr.contains("GRANT_RUNTIME_PERMISSIONS", ignoreCase = true) ||
+            outStr.isEmpty()
+        ) {
+            "On OnePlus/Oppo/Realme: enable 'Disable permission monitoring' at bottom of Developer Options, then tap Retry."
+        } else {
+            outStr.take(160)
+        }
+        return false to "Granted Secure=$okSecure, Usage=$okUsage. $hint"
+    }
+
+    fun retryGrantOnly(ctx: Context): Pair<Boolean, String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return false to "Requires Android 11 or higher."
+        }
+        return try {
+            val mgr = LocalAdbConnectionManager.getInstance(ctx)
+            val connected = mgr.autoConnect(ctx, 8000L)
+            if (!connected) {
+                return false to "Could not connect. Make sure Wireless Debugging is ON (or re-pair)."
+            }
+            executeGrants(mgr, ctx)
+        } catch (t: Throwable) {
+            false to (t.message ?: t.javaClass.simpleName ?: "Retry grant failed")
+        }
+    }
+
     fun pairAndGrant(ctx: Context, pairingPort: Int, pairingCode: String): Pair<Boolean, String> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return false to "On-device Wireless Debugging requires Android 11 or higher."
@@ -448,38 +501,14 @@ object OnDeviceAdbManager {
                 }
             }
             if (!paired) {
-                return false to "Pairing failed. Keep the Pair popup open and verify PORT & CODE."
+                return false to "Pairing failed. Keep Pair popup open and check Port & Code."
             }
 
             val connected = mgr.autoConnect(ctx, 8000L)
             if (!connected) {
                 return false to "Paired, but could not auto-connect. Make sure Wireless Debugging stays ON."
             }
-            val pkg = ctx.packageName
-            val stream = mgr.openStream("shell:")
-            stream.openOutputStream().use { out ->
-                val cmds = "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS\\n" +
-                    "pm grant $pkg android.permission.PACKAGE_USAGE_STATS\\n" +
-                    "exit\\n"
-                out.write(cmds.toByteArray(StandardCharsets.UTF_8))
-                out.flush()
-            }
-            try {
-                stream.openInputStream().use { inp ->
-                    val buf = ByteArray(1024)
-                    while (inp.read(buf) != -1) {}
-                }
-            } catch (_: Exception) {}
-            try { stream.close() } catch (_: Exception) {}
-            try { mgr.disconnect() } catch (_: Exception) {}
-
-            val okSecure = hasWriteSecureSettings(ctx)
-            val okUsage = hasUsageStats(ctx)
-            if (okSecure && okUsage) {
-                true to "Permissions granted! You can now turn OFF Developer Options."
-            } else {
-                false to "Command ran, but status: WRITE_SECURE_SETTINGS=$okSecure, USAGE_STATS=$okUsage"
-            }
+            executeGrants(mgr, ctx)
         } catch (t: Throwable) {
             false to (t.message ?: t.javaClass.simpleName ?: "On-device ADB pairing failed")
         }
@@ -487,7 +516,7 @@ object OnDeviceAdbManager {
 }`
         )
 
-        // PairingNotificationReceiver.kt - Allows entering "PORT CODE" directly from notification shade without closing Wireless Debugging dialog
+        // PairingNotificationReceiver.kt - Two separate input buttons (PORT and CODE) + RETRY GRANT
         fs.writeFileSync(path.join(pkg, 'PairingNotificationReceiver.kt'),
             `package com.edu.whatsappinterceptor
 import android.app.Notification
@@ -502,30 +531,86 @@ import android.os.Build
 
 class PairingNotificationReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val results = RemoteInput.getResultsFromIntent(intent) ?: return
-        val raw = results.getCharSequence(KEY_PAIR_INPUT)?.toString()?.trim() ?: ""
-        val parts = raw.split(Regex("\\\\s+|[:,-]+")).filter { it.isNotBlank() }
-        val port = parts.getOrNull(0)?.toIntOrNull()
-        val code = parts.getOrNull(1)
+        val prefs = context.getSharedPreferences("sraas_settings", 0)
+        val action = intent.action ?: ""
 
-        if (port == null || code.isNullOrBlank()) {
-            updateNotification(context, "Invalid format. Reply with: PORT CODE (e.g. 39583 265084)", keepInput = true)
+        if (action == ACTION_RETRY) {
+            runAsyncGrant(context) {
+                updateNotification(context, "Connecting (already paired) & granting...", keepInput = false)
+                OnDeviceAdbManager.retryGrantOnly(context)
+            }
             return
         }
 
+        val results = RemoteInput.getResultsFromIntent(intent) ?: return
+        var port: Int? = prefs.getInt(PREF_PORT, -1).takeIf { it > 0 }
+        var code: String? = prefs.getString(PREF_CODE, null)?.takeIf { it.isNotBlank() }
+
+        if (action == ACTION_PORT) {
+            val raw = results.getCharSequence(KEY_PORT_INPUT)?.toString()?.trim() ?: ""
+            val parts = raw.split(Regex("\\\\s+|[:,-]+")).filter { it.isNotBlank() }
+            val p = parts.getOrNull(0)?.toIntOrNull()
+            if (p != null && p in 1..65535) {
+                port = p
+                prefs.edit().putInt(PREF_PORT, p).apply()
+            }
+            if (parts.size >= 2 && !parts[1].isNullOrBlank()) {
+                code = parts[1].trim()
+                prefs.edit().putString(PREF_CODE, code).apply()
+            }
+        } else if (action == ACTION_CODE) {
+            val raw = results.getCharSequence(KEY_CODE_INPUT)?.toString()?.trim() ?: ""
+            val parts = raw.split(Regex("\\\\s+|[:,-]+")).filter { it.isNotBlank() }
+            if (parts.size >= 2) {
+                val p = parts.getOrNull(0)?.toIntOrNull()
+                if (p != null && p in 1..65535) {
+                    port = p
+                    prefs.edit().putInt(PREF_PORT, p).apply()
+                }
+                code = parts[1].trim()
+                prefs.edit().putString(PREF_CODE, code).apply()
+            } else if (raw.isNotBlank()) {
+                code = raw
+                prefs.edit().putString(PREF_CODE, code).apply()
+            }
+        }
+
+        if (port == null && code.isNullOrBlank()) {
+            updateNotification(context, "Step 1: Tap '1. PORT' or '2. CODE' to enter values.", keepInput = true)
+            return
+        }
+        if (port == null) {
+            updateNotification(context, "Code saved (\$code). Now tap '1. PORT' and enter pairing port (e.g. 39061).", keepInput = true)
+            return
+        }
+        if (code.isNullOrBlank()) {
+            updateNotification(context, "Port saved (\$port). Now tap '2. CODE' and enter 6-digit pairing code.", keepInput = true)
+            return
+        }
+
+        val finalPort = port
+        val finalCode = code
+        prefs.edit().remove(PREF_PORT).remove(PREF_CODE).apply()
+
+        runAsyncGrant(context) {
+            updateNotification(context, "Pairing port \$finalPort & granting permissions...", keepInput = false)
+            OnDeviceAdbManager.pairAndGrant(context, finalPort, finalCode)
+        }
+    }
+
+    private fun runAsyncGrant(context: Context, task: () -> Pair<Boolean, String>) {
         val pendingResult = goAsync()
         Thread {
             try {
-                updateNotification(context, "Pairing on port \$port...", keepInput = false)
-                val (ok, msg) = OnDeviceAdbManager.pairAndGrant(context, port, code)
+                val (ok, msg) = task()
                 if (ok) {
                     PaymentWatcherService.startIfPermitted(context)
-                    updateNotification(context, "✅ Granted! You can turn OFF Developer Options now.", keepInput = false)
+                    updateNotification(context, "✅ \$msg", keepInput = false)
                 } else {
-                    updateNotification(context, "❌ \$msg (Tap reply to retry: PORT CODE)", keepInput = true)
+                    updateNotification(context, "❌ \$msg", keepInput = true, showRetry = true)
                 }
             } catch (t: Throwable) {
-                updateNotification(context, "❌ Error: \${t.message ?: t.javaClass.simpleName}", keepInput = true)
+                updateNotification(context, "❌ Error: \${t.message ?: t.javaClass.simpleName}", keepInput = true, showRetry = true)
             } finally {
                 pendingResult.finish()
             }
@@ -535,17 +620,31 @@ class PairingNotificationReceiver : BroadcastReceiver() {
     companion object {
         private const val CHANNEL_ID = "sraas_adb_pair"
         private const val NOTIF_ID = 2043
-        private const val KEY_PAIR_INPUT = "key_pair_input"
+        private const val ACTION_PORT = "com.edu.whatsappinterceptor.ACTION_PAIR_PORT"
+        private const val ACTION_CODE = "com.edu.whatsappinterceptor.ACTION_PAIR_CODE"
+        private const val ACTION_RETRY = "com.edu.whatsappinterceptor.ACTION_PAIR_RETRY"
+        private const val KEY_PORT_INPUT = "key_pair_port"
+        private const val KEY_CODE_INPUT = "key_pair_code"
+        private const val PREF_PORT = "pending_pair_port"
+        private const val PREF_CODE = "pending_pair_code"
 
         fun showNotification(context: Context) {
+            context.getSharedPreferences("sraas_settings", 0)
+                .edit().remove(PREF_PORT).remove(PREF_CODE).apply()
             updateNotification(
                 context,
-                "Open Wireless Debugging → Pair with code, then reply here: PORT CODE (e.g. 39583 265084)",
-                keepInput = true
+                "Keep 'Pair with device' popup open, then enter Port & Code separately below.",
+                keepInput = true,
+                showRetry = true
             )
         }
 
-        private fun updateNotification(context: Context, text: String, keepInput: Boolean) {
+        private fun updateNotification(
+            context: Context,
+            text: String,
+            keepInput: Boolean,
+            showRetry: Boolean = false
+        ) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val ch = NotificationChannel(CHANNEL_ID, "ADB Pairing Helper", NotificationManager.IMPORTANCE_HIGH)
@@ -559,25 +658,60 @@ class PairingNotificationReceiver : BroadcastReceiver() {
                 Notification.Builder(context)
             }
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("Wireless Debugging Pairing")
+                .setContentTitle("Wireless Debugging Setup")
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
                 .setAutoCancel(!keepInput)
 
             if (keepInput && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                val remoteInput = RemoteInput.Builder(KEY_PAIR_INPUT)
-                    .setLabel("PORT CODE (e.g. 39583 265084)")
-                    .build()
-                val replyIntent = Intent(context, PairingNotificationReceiver::class.java)
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-                val replyPi = PendingIntent.getBroadcast(context, 1, replyIntent, flags)
-                val action = Notification.Action.Builder(
-                    android.R.drawable.ic_menu_send,
-                    "ENTER PORT & CODE",
-                    replyPi
-                ).addRemoteInput(remoteInput).build()
-                builder.addAction(action)
+
+                val portInput = RemoteInput.Builder(KEY_PORT_INPUT)
+                    .setLabel("Pairing Port (e.g. 39061)")
+                    .build()
+                val portIntent = Intent(context, PairingNotificationReceiver::class.java).apply {
+                    action = ACTION_PORT
+                }
+                val portPi = PendingIntent.getBroadcast(context, 1, portIntent, flags)
+                builder.addAction(
+                    Notification.Action.Builder(
+                        android.R.drawable.ic_menu_edit,
+                        "1. PORT",
+                        portPi
+                    ).addRemoteInput(portInput).build()
+                )
+
+                val codeInput = RemoteInput.Builder(KEY_CODE_INPUT)
+                    .setLabel("6-Digit Code (e.g. 243774)")
+                    .build()
+                val codeIntent = Intent(context, PairingNotificationReceiver::class.java).apply {
+                    action = ACTION_CODE
+                }
+                val codePi = PendingIntent.getBroadcast(context, 2, codeIntent, flags)
+                builder.addAction(
+                    Notification.Action.Builder(
+                        android.R.drawable.ic_menu_send,
+                        "2. CODE",
+                        codePi
+                    ).addRemoteInput(codeInput).build()
+                )
+
+                if (showRetry) {
+                    val retryFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+                    val retryIntent = Intent(context, PairingNotificationReceiver::class.java).apply {
+                        action = ACTION_RETRY
+                    }
+                    val retryPi = PendingIntent.getBroadcast(context, 3, retryIntent, retryFlags)
+                    builder.addAction(
+                        Notification.Action.Builder(
+                            android.R.drawable.ic_menu_rotate,
+                            "RETRY GRANT",
+                            retryPi
+                        ).build()
+                    )
+                }
             }
 
             nm.notify(NOTIF_ID, builder.build())
@@ -2577,6 +2711,25 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
         } catch (t: Throwable) {
             p.resolve(false)
         }
+    }
+
+    @ReactMethod fun retryGrantPermissions(p: Promise) {
+        Thread {
+            val res = org.json.JSONObject()
+            try {
+                val ctx = reactApplicationContext
+                val (ok, msg) = OnDeviceAdbManager.retryGrantOnly(ctx)
+                if (ok) {
+                    PaymentWatcherService.startIfPermitted(ctx)
+                }
+                res.put("ok", ok)
+                res.put("message", msg)
+            } catch (t: Throwable) {
+                res.put("ok", false)
+                res.put("message", t.message ?: t.javaClass.simpleName ?: "Retry failed")
+            }
+            p.resolve(res.toString())
+        }.start()
     }
 }
 `);
