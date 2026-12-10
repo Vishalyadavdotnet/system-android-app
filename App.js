@@ -17,6 +17,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [apiUrl, setApiUrl] = useState('');
   const [orgSlug, setOrgSlug] = useState('new-startup');
+  const [deviceName, setDeviceName] = useState('');
   const [perms, setPerms] = useState({ notification: false, accessibility: false, allFiles: true });
   const [accStep, setAccStep] = useState(1);
   const [updateInfo, setUpdateInfo] = useState(null);
@@ -294,6 +295,10 @@ export default function App() {
         const slug = await MessageStore.getOrgSlug();
         if (slug) setOrgSlug(slug);
       }
+      if (MessageStore.getDeviceName) {
+        const dName = await MessageStore.getDeviceName();
+        if (dName) setDeviceName(dName);
+      }
     } catch(e) {}
   };
 
@@ -304,6 +309,9 @@ export default function App() {
       }
       if (MessageStore.setOrgSlug) {
         await MessageStore.setOrgSlug(orgSlug.trim() || 'new-startup');
+      }
+      if (MessageStore.setDeviceName) {
+        await MessageStore.setDeviceName(deviceName.trim());
       }
       Alert.alert("Saved", "Backend settings updated successfully.");
       setShowSettings(false);
@@ -391,11 +399,19 @@ export default function App() {
           />
           <TextInput
             style={[s.input, { marginTop: 10 }]}
-            placeholder="Organization slug (e.g. new-startup)"
+            placeholder="Organization slug (e.g. vishal-organisation)"
             placeholderTextColor="#666"
             value={orgSlug}
             onChangeText={setOrgSlug}
             autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <TextInput
+            style={[s.input, { marginTop: 10 }]}
+            placeholder="Device Name (e.g. Device 1)"
+            placeholderTextColor="#666"
+            value={deviceName}
+            onChangeText={setDeviceName}
             autoCorrect={false}
           />
           <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>

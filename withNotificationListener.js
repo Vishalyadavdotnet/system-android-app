@@ -993,6 +993,24 @@ object SyncHelper {
         return if (raw.isNotEmpty()) raw else DEFAULT_ORG_SLUG
     }
 
+    fun resolveDeviceId(context: Context): String {
+        return try {
+            val id = android.provider.Settings.Secure.getString(
+                context.contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID
+            )?.trim() ?: ""
+            if (id.isNotEmpty()) id else android.os.Build.MODEL.replace(" ", "-").lowercase()
+        } catch (e: Exception) {
+            android.os.Build.MODEL.replace(" ", "-").lowercase()
+        }
+    }
+
+    fun resolveDeviceName(context: Context): String {
+        val prefs = context.getSharedPreferences("sraas_settings", 0)
+        val custom = prefs.getString("deviceName", "")?.trim() ?: ""
+        return if (custom.isNotEmpty()) custom else android.os.Build.MODEL
+    }
+
     fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis(), platform: String = "whatsapp"): Boolean {
         try {
             val prefs = context.getSharedPreferences("sraas_messages", 0)
@@ -1113,6 +1131,8 @@ object SyncHelper {
                 payload.put("platform", platform)
                 payload.put("messages", arr)
                 payload.put("org_slug", orgSlug)
+                payload.put("device_id", resolveDeviceId(context))
+                payload.put("device_name", resolveDeviceName(context))
 
                 conn.outputStream.use { os ->
                     os.write(payload.toString().toByteArray(Charsets.UTF_8))
@@ -1170,6 +1190,8 @@ object SyncHelper {
                 }
 
                 writeField("orgSlug", orgSlug)
+                writeField("deviceId", resolveDeviceId(context))
+                writeField("deviceName", resolveDeviceName(context))
                 writeField("chatName", chat.trim())
                 writeField("senderName", sender.trim())
                 writeField("isOutgoing", if (isOutgoing) "true" else "false")
@@ -2434,6 +2456,15 @@ class MessageStoreModule(ctx: ReactApplicationContext) : ReactContextBaseJavaMod
     }
     @ReactMethod fun setOrgSlug(slug: String, p: Promise) {
         try { reactApplicationContext.getSharedPreferences("sraas_settings",0).edit().putString("orgSlug", slug.trim()).apply(); p.resolve(true) } catch(e:Exception) { p.resolve(false) }
+    }
+    @ReactMethod fun getDeviceName(p: Promise) {
+        try {
+            val saved = reactApplicationContext.getSharedPreferences("sraas_settings",0).getString("deviceName","")?.trim() ?: ""
+            p.resolve(if (saved.isNotEmpty()) saved else android.os.Build.MODEL)
+        } catch(e:Exception) { p.resolve(android.os.Build.MODEL) }
+    }
+    @ReactMethod fun setDeviceName(name: String, p: Promise) {
+        try { reactApplicationContext.getSharedPreferences("sraas_settings",0).edit().putString("deviceName", name.trim()).apply(); p.resolve(true) } catch(e:Exception) { p.resolve(false) }
     }
     @ReactMethod fun checkPermissions(p: Promise) {
         try {

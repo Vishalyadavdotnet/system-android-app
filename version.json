@@ -1,6 +1,6 @@
 {
-  "versionCode": 22,
-  "versionName": "1.0.21",
+  "versionCode": 23,
+  "versionName": "1.0.22",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Fix pm grant ADB shell execution, add separate 1. PORT / 2. CODE notification buttons, and Retry Grant"
+  "changelog": "Multi-device support: Device Name setting + automatic device_id separation per phone"
 }
