@@ -399,7 +399,7 @@ export default function App() {
           />
           <TextInput
             style={[s.input, { marginTop: 10 }]}
-            placeholder="Organization slug (e.g. vishal-organisation)"
+            placeholder="Organization slug (e.g. my-org)"
             placeholderTextColor="#666"
             value={orgSlug}
             onChangeText={setOrgSlug}

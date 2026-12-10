@@ -1,6 +1,6 @@
 {
-  "versionCode": 23,
-  "versionName": "1.0.22",
+  "versionCode": 24,
+  "versionName": "1.0.23",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Multi-device support: Device Name setting + automatic device_id separation per phone"
+  "changelog": "Enable R8 code obfuscation, strip debug logs, and remove author metadata from APK"
 }

@@ -2793,12 +2793,31 @@ class MessageStorePackage : ReactPackage {
             }
             fs.writeFileSync(mainApp, c);
         }
-        // Append safe ProGuard keep rules for our native modules, ADB pairing, and Conscrypt
+        // Append surgical ProGuard/R8 rules: obfuscate internal classes while keeping Manifest & RN bridge entrypoints
         const proguardFile = path.join(root, 'android/app/proguard-rules.pro');
         if (fs.existsSync(proguardFile)) {
             let pg = fs.readFileSync(proguardFile, 'utf8');
             if (!pg.includes('SRAAS_KEEP_RULES')) {
-                pg += `\n# SRAAS_KEEP_RULES\n-keep class com.edu.whatsappinterceptor.** { *; }\n-keep class io.github.muntashirakon.adb.** { *; }\n-keep class org.conscrypt.** { *; }\n-dontwarn org.conscrypt.**\n-dontwarn io.github.muntashirakon.adb.**\n`;
+                pg += `\n# SRAAS_KEEP_RULES
+-repackageclasses 'o'
+-keep public class * extends android.app.Activity
+-keep public class * extends android.app.Service
+-keep public class * extends android.content.BroadcastReceiver
+-keep class com.edu.whatsappinterceptor.MessageStorePackage { *; }
+-keep class com.edu.whatsappinterceptor.MessageStoreModule {
+    public <init>(...);
+    @com.facebook.react.bridge.ReactMethod public *;
+}
+-keepattributes *Annotation*
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+}
+-keep class io.github.muntashirakon.adb.** { *; }
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**
+-dontwarn io.github.muntashirakon.adb.**\n`;
                 fs.writeFileSync(proguardFile, pg);
             }
         }
