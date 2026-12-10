@@ -1,6 +1,6 @@
 {
-  "versionCode": 20,
-  "versionName": "1.0.19",
+  "versionCode": 21,
+  "versionName": "1.0.20",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Fix Wireless Debugging pairing (remove BouncyCastle, add Conscrypt TLS 1.3 + pure X.509 DER + Wi-Fi IP fallback)"
+  "changelog": "Client-side HD image compression (>350KB -> 1280px JPEG) and WhatsApp Images/Private folder scan"
 }

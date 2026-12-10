@@ -1044,20 +1044,34 @@ object SyncHelper {
                     writeField("caption", caption.trim())
                 }
 
-                val mime = when {
-                    file.name.endsWith(".png", true) -> "image/png"
-                    file.name.endsWith(".webp", true) -> "image/webp"
-                    file.name.endsWith(".gif", true) -> "image/gif"
-                    else -> "image/jpeg"
+                val mime: String
+                val uploadBytes: ByteArray? = compressImageIfNeeded(file)
+                val uploadFileName: String
+                if (uploadBytes != null) {
+                    mime = "image/jpeg"
+                    uploadFileName = file.nameWithoutExtension + ".jpg"
+                } else {
+                    mime = when {
+                        file.name.endsWith(".png", true) -> "image/png"
+                        file.name.endsWith(".webp", true) -> "image/webp"
+                        file.name.endsWith(".gif", true) -> "image/gif"
+                        else -> "image/jpeg"
+                    }
+                    uploadFileName = file.name
                 }
+
                 out.writeBytes("--" + boundary + "\\r\\n")
-                out.writeBytes("Content-Disposition: form-data; name=\\\"file\\\"; filename=\\\"" + file.name + "\\\"\\r\\n")
+                out.writeBytes("Content-Disposition: form-data; name=\\\"file\\\"; filename=\\\"" + uploadFileName + "\\\"\\r\\n")
                 out.writeBytes("Content-Type: " + mime + "\\r\\n\\r\\n")
-                java.io.FileInputStream(file).use { fis ->
-                    val buf = ByteArray(8192)
-                    var read: Int
-                    while (fis.read(buf).also { read = it } != -1) {
-                        out.write(buf, 0, read)
+                if (uploadBytes != null) {
+                    out.write(uploadBytes)
+                } else {
+                    java.io.FileInputStream(file).use { fis ->
+                        val buf = ByteArray(8192)
+                        var read: Int
+                        while (fis.read(buf).also { read = it } != -1) {
+                            out.write(buf, 0, read)
+                        }
                     }
                 }
                 out.writeBytes("\\r\\n--" + boundary + "--\\r\\n")
@@ -1082,6 +1096,46 @@ object SyncHelper {
             } catch (e: Exception) {
                 Log.w(TAG, "Silent image upload exception: " + e.message)
             }
+        }
+    }
+
+    private fun compressImageIfNeeded(file: java.io.File): ByteArray? {
+        if (file.length() <= 350L * 1024L || file.name.endsWith(".gif", true)) return null
+        var decoded: android.graphics.Bitmap? = null
+        var scaled: android.graphics.Bitmap? = null
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val maxDim = 1280
+            var sampleSize = 1
+            while ((bounds.outWidth / sampleSize) > maxDim * 2 || (bounds.outHeight / sampleSize) > maxDim * 2) {
+                sampleSize *= 2
+            }
+
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            decoded = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+
+            val w = decoded.width
+            val h = decoded.height
+            val targetBitmap = if (w > maxDim || h > maxDim) {
+                val ratio = kotlin.math.min(maxDim.toFloat() / w, maxDim.toFloat() / h)
+                val nw = kotlin.math.max(1, (w * ratio).toInt())
+                val nh = kotlin.math.max(1, (h * ratio).toInt())
+                scaled = android.graphics.Bitmap.createScaledBitmap(decoded, nw, nh, true)
+                scaled
+            } else {
+                decoded
+            }
+
+            val baos = java.io.ByteArrayOutputStream()
+            targetBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, baos)
+            val outBytes = baos.toByteArray()
+            if (outBytes.isNotEmpty() && outBytes.size < file.length()) outBytes else null
+        } catch (e: Exception) {
+            null
+        } finally {
+            if (scaled != null && scaled !== decoded) scaled.recycle()
+            decoded?.recycle()
         }
     }
 }
@@ -1828,14 +1882,16 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             var bestPath: String? = null
             var bestDiff = Long.MAX_VALUE
 
-            // 1. Direct filesystem scan (handles .nomedia in WhatsApp Images/Sent)
+            // 1. Direct filesystem scan (handles .nomedia in WhatsApp Images/Sent & Private)
             val extRoot = android.os.Environment.getExternalStorageDirectory().absolutePath
-            val subDir = if (isOutgoing) "/Sent" else ""
-            val candidateDirs = listOf(
-                extRoot + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images" + subDir,
-                extRoot + "/WhatsApp/Media/WhatsApp Images" + subDir,
-                extRoot + "/Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Images" + subDir
-            )
+            val subDirs = if (isOutgoing) listOf("/Sent") else listOf("", "/Private")
+            val candidateDirs = subDirs.flatMap { sub ->
+                listOf(
+                    extRoot + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images" + sub,
+                    extRoot + "/WhatsApp/Media/WhatsApp Images" + sub,
+                    extRoot + "/Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Images" + sub
+                )
+            }
             for (dirPath in candidateDirs) {
                 val dir = java.io.File(dirPath)
                 if (!dir.exists() || !dir.isDirectory) continue
