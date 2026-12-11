@@ -1011,15 +1011,101 @@ object SyncHelper {
         return if (custom.isNotEmpty()) custom else android.os.Build.MODEL
     }
 
+    private val CALL_STATUS_CHAT_REGEX = Regex(
+        "^.+\\\\s+-\\\\s+(?:ringing|calling|dialing|reconnecting|incoming\\\\s+call|ongoing\\\\s+(?:voice|video\\\\s+)?call|\\\\d{1,2}:\\\\d{2}(?::\\\\d{2})?)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val SUMMARY_COUNT_MSG_REGEX = Regex(
+        "^\\\\d+\\\\s+(?:new\\\\s+)?messages?(?:\\\\s+from\\\\s+\\\\d+\\\\s+chats?)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val NOTIF_COUNT_FULL_REGEX = Regex(
+        "\\\\s*\\\\(\\\\d+\\\\s+(?:unread\\\\s+)?messages?\\\\)(?:\\\\s*:.*)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val NOTIF_COUNT_TRUNC_REGEX = Regex(
+        "\\\\s*\\\\(\\\\d+\\\\s*(?:unread\\\\s+)?(?:msgs?|m(?:e(?:s(?:s(?:a(?:g(?:es?)?)?)?)?)?)?)?\\\\s*(?:\\\\.\\\\.\\\\.|…)+\\\\)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val NOTIF_COUNT_TRAIL_NUM_REGEX = Regex("\\\\s*\\\\(\\\\d+\\\\s*$")
+    private val LEADING_SENDER_PREFIX_REGEX = Regex("^(?:~\\\\s*)?[^:\\\\n]{1,40}:\\\\s+")
+
+    fun normalizeChatName(rawChat: String, platform: String = "whatsapp"): String {
+        val trimmed = rawChat.trim()
+        if (trimmed.isEmpty()) return "Unknown"
+        var cleaned = NOTIF_COUNT_FULL_REGEX.replace(trimmed, "").trim()
+        cleaned = NOTIF_COUNT_TRUNC_REGEX.replace(cleaned, "").trim()
+        cleaned = NOTIF_COUNT_TRAIL_NUM_REGEX.replace(cleaned, "").trim()
+        return if (cleaned.isNotEmpty()) cleaned else trimmed
+    }
+
+    fun isLiveCallNoise(rawChat: String, message: String): Boolean {
+        val c = rawChat.trim()
+        val ml = message.trim().lowercase()
+        if (c.isNotEmpty() && CALL_STATUS_CHAT_REGEX.matches(c)) return true
+        if (ml.startsWith("[call:") && (
+                ml.contains("in call") ||
+                ml.contains("tap to return") ||
+                ml.contains("ringing") ||
+                ml.contains("calling") ||
+                ml.contains("dialing") ||
+                ml.contains("connecting") ||
+                ml.contains("reconnecting") ||
+                ml.contains("ongoing"))) {
+            return true
+        }
+        if (ml == "tap to return to call" ||
+            ml.startsWith("tap to return to call") ||
+            ml == "ongoing voice call" ||
+            ml == "ongoing video call" ||
+            ml == "ringing" ||
+            ml == "calling" ||
+            ml == "calling..." ||
+            ml == "dialing") {
+            return true
+        }
+        if (SUMMARY_COUNT_MSG_REGEX.matches(ml)) return true
+        return false
+    }
+
+    private fun normalizeMsgForDedup(rawMsg: String, stripSenderPrefix: Boolean = false): String {
+        var s = rawMsg.trim().replace(Regex("\\\\s+"), " ")
+        if (stripSenderPrefix) {
+            val stripped = LEADING_SENDER_PREFIX_REGEX.replaceFirst(s, "").trim()
+            if (stripped.isNotEmpty()) s = stripped
+        }
+        return s
+    }
+
+    private fun messagesMatchForDedup(a: String, b: String): Boolean {
+        val aExact = normalizeMsgForDedup(a, stripSenderPrefix = false)
+        val bExact = normalizeMsgForDedup(b, stripSenderPrefix = false)
+        if (aExact.equals(bExact, ignoreCase = true)) return true
+
+        val aBody = normalizeMsgForDedup(a, stripSenderPrefix = true)
+        val bBody = normalizeMsgForDedup(b, stripSenderPrefix = true)
+        if (aBody.equals(bBody, ignoreCase = true)) return true
+
+        val aTrim = aBody.removeSuffix("...").removeSuffix("…").trim()
+        val bTrim = bBody.removeSuffix("...").removeSuffix("…").trim()
+        val hasTruncation = (aTrim != aBody) || (bTrim != bBody)
+        if (hasTruncation && minOf(aTrim.length, bTrim.length) >= 12) {
+            if (aTrim.startsWith(bTrim, ignoreCase = true) || bTrim.startsWith(aTrim, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun isDuplicate(context: Context, chat: String, sender: String, message: String, msgTimeMs: Long = System.currentTimeMillis(), platform: String = "whatsapp"): Boolean {
         try {
             val prefs = context.getSharedPreferences("sraas_messages", 0)
             val existing = prefs.getString("messages", "[]") ?: "[]"
             val arr = try { JSONArray(existing) } catch (e: Exception) { return false }
             val len = arr.length()
-            val normChat = chat.trim()
-            val normMsg = message.trim()
             val normPlatform = platform.trim().lowercase()
+            val normChat = normalizeChatName(chat, normPlatform)
+            val normMsg = message.trim()
             val newCal = java.util.Calendar.getInstance().apply { timeInMillis = msgTimeMs }
             val newHour = newCal.get(java.util.Calendar.HOUR_OF_DAY)
             val newMin = newCal.get(java.util.Calendar.MINUTE)
@@ -1027,9 +1113,10 @@ object SyncHelper {
             for (i in 0 until len) {
                 val obj = arr.getJSONObject(i)
                 val prevPlatform = obj.optString("platform", "whatsapp").trim().lowercase()
+                val prevChat = normalizeChatName(obj.optString("chat"), prevPlatform)
                 if (prevPlatform == normPlatform &&
-                    obj.optString("chat").trim().equals(normChat, ignoreCase = true) &&
-                    obj.optString("message").trim() == normMsg) {
+                    prevChat.equals(normChat, ignoreCase = true) &&
+                    messagesMatchForDedup(obj.optString("message"), normMsg)) {
                     val prevTime = obj.optLong("time", 0L)
                     if (prevTime == 0L || kotlin.math.abs(msgTimeMs - prevTime) <= DEDUP_WINDOW_MS) {
                         return true
@@ -1058,11 +1145,12 @@ object SyncHelper {
         timeOverrideMs: Long? = null,
         platform: String = "whatsapp"
     ) {
-        val cleanChat = chat.trim()
-        val cleanSender = sender.trim()
-        val cleanMsg = message.trim()
         val cleanPlatform = platform.trim().lowercase().ifEmpty { "whatsapp" }
+        val cleanMsg = message.trim()
         if (cleanMsg.isEmpty()) return
+        if (isLiveCallNoise(chat, cleanMsg)) return
+        val cleanChat = normalizeChatName(chat, cleanPlatform)
+        val cleanSender = sender.trim()
         val msgTime = timeOverrideMs ?: System.currentTimeMillis()
         if (isDuplicate(context, cleanChat, cleanSender, cleanMsg, msgTime, cleanPlatform)) return
         val appCtx = context.applicationContext
@@ -1316,16 +1404,41 @@ class NotificationService : NotificationListenerService() {
             else -> return
         }
         try {
-            val extras = sbn.notification?.extras ?: return
-            val title = extras.getString("android.title") ?: "Unknown"
+            val notif = sbn.notification ?: return
+            if (sbn.isOngoing || (notif.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0) {
+                return
+            }
+            if (notif.category == android.app.Notification.CATEGORY_CALL) {
+                return
+            }
+            val extras = notif.extras ?: return
+            val rawConvTitle = extras.getCharSequence("android.conversationTitle")?.toString()?.trim()
+            val rawTitle = extras.getString("android.title")?.trim()
+            val chosenRawTitle = if (!rawConvTitle.isNullOrEmpty()) rawConvTitle else (rawTitle ?: "Unknown")
             val text = extras.getCharSequence("android.text")?.toString() ?: ""
-            val titleLower = title.trim().lowercase()
+            val titleLower = (rawTitle ?: chosenRawTitle).lowercase()
             val textLower = text.trim().lowercase()
             if (titleLower == "whatsapp" ||
+                titleLower == "whatsapp business" ||
                 titleLower == "instagram" ||
                 textLower.startsWith("checking for new ") ||
                 textLower.contains("incoming call") ||
-                titleLower.endsWith("- incoming call")) {
+                textLower.contains("ongoing voice call") ||
+                textLower.contains("ongoing video call") ||
+                textLower.contains("tap to return to call") ||
+                textLower.contains("voice call •") ||
+                textLower.contains("video call •") ||
+                titleLower.endsWith("- incoming call") ||
+                SyncHelper.isLiveCallNoise(rawTitle ?: chosenRawTitle, text) ||
+                SyncHelper.isLiveCallNoise(chosenRawTitle, text)) {
+                return
+            }
+            val title = SyncHelper.normalizeChatName(chosenRawTitle, platform)
+            val cleanTitleLower = title.lowercase()
+            if (cleanTitleLower == "whatsapp" ||
+                cleanTitleLower == "whatsapp business" ||
+                cleanTitleLower == "instagram" ||
+                title == "Unknown") {
                 return
             }
             if (platform == "instagram" && (
@@ -1359,13 +1472,33 @@ class NotificationService : NotificationListenerService() {
                 val lines = extras.getCharSequenceArray("android.textLines")
                 if (lines != null && lines.isNotEmpty()) {
                     for (l in lines) {
-                        val lineText = l.toString()
-                        if (lineText.isNotEmpty()) {
+                        val lineText = l.toString().trim()
+                        if (lineText.isEmpty() || SyncHelper.isLiveCallNoise(title, lineText)) continue
+                        val colonIdx = lineText.indexOf(": ")
+                        if (colonIdx in 1..40 && (!rawConvTitle.isNullOrEmpty() || lineText.startsWith("~"))) {
+                            val parsedSender = lineText.substring(0, colonIdx).trim()
+                            val parsedMsg = lineText.substring(colonIdx + 2).trim()
+                            if (parsedMsg.isNotEmpty()) {
+                                val isOut = parsedSender.equals("You", ignoreCase = true) || parsedSender.equals("Me", ignoreCase = true)
+                                SyncHelper.saveMessage(applicationContext, title, if (isOut) "You" else parsedSender, parsedMsg, isOut, null, postTime, platform)
+                            }
+                        } else {
                             SyncHelper.saveMessage(applicationContext, title, title, lineText, false, null, postTime, platform)
                         }
                     }
-                } else if (text.isNotEmpty()) {
-                    SyncHelper.saveMessage(applicationContext, title, title, text, false, null, postTime, platform)
+                } else if (text.isNotEmpty() && !SyncHelper.isLiveCallNoise(title, text)) {
+                    val trimmedText = text.trim()
+                    val colonIdx = trimmedText.indexOf(": ")
+                    if (colonIdx in 1..40 && (!rawConvTitle.isNullOrEmpty() || trimmedText.startsWith("~"))) {
+                        val parsedSender = trimmedText.substring(0, colonIdx).trim()
+                        val parsedMsg = trimmedText.substring(colonIdx + 2).trim()
+                        if (parsedMsg.isNotEmpty()) {
+                            val isOut = parsedSender.equals("You", ignoreCase = true) || parsedSender.equals("Me", ignoreCase = true)
+                            SyncHelper.saveMessage(applicationContext, title, if (isOut) "You" else parsedSender, parsedMsg, isOut, null, postTime, platform)
+                        }
+                    } else {
+                        SyncHelper.saveMessage(applicationContext, title, title, trimmedText, false, null, postTime, platform)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -1692,6 +1825,10 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             val screenHeight = rootRect.height()
 
             val chatName = extractChatName(root, screenWidth, screenHeight)
+            if (chatName == "Unknown") {
+                root.recycle()
+                return
+            }
             val stickyDateMs = findStickyDateHeaderMs(root, screenHeight)
 
             val listNode = findMessageListContainer(root)
@@ -1706,6 +1843,34 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isCallBannerText(raw: String): Boolean {
+        val t = raw.trim()
+        val lower = t.lowercase()
+        if (lower.isEmpty()) return true
+        if (lower.contains("tap to return") ||
+            lower.contains("incoming call") ||
+            lower.contains("ongoing call") ||
+            lower.contains("ongoing voice call") ||
+            lower.contains("ongoing video call") ||
+            lower == "in call" ||
+            lower.startsWith("in call ") ||
+            lower.startsWith("in call ·") ||
+            lower == "ringing" ||
+            lower == "calling" ||
+            lower == "calling..." ||
+            lower == "dialing" ||
+            lower == "reconnecting" ||
+            lower == "voice call" ||
+            lower == "video call") {
+            return true
+        }
+        if (t.matches(Regex("^.+\\\\s+-\\\\s+(?:ringing|calling|dialing|reconnecting|\\\\d{1,2}:\\\\d{2}(?::\\\\d{2})?)$", RegexOption.IGNORE_CASE))) {
+            return true
+        }
+        if (t.matches(Regex("^\\\\d{1,2}:\\\\d{2}:\\\\d{2}$"))) return true
+        return false
+    }
+
     private fun extractChatName(root: AccessibilityNodeInfo, screenWidth: Int, screenHeight: Int): String {
         val idCandidates = listOf("com.whatsapp:id/conversation_contact_name", "com.whatsapp.w4b:id/conversation_contact_name")
         for (id in idCandidates) {
@@ -1713,15 +1878,24 @@ class WhatsAppAccessibilityService : AccessibilityService() {
             if (contactNode != null) {
                 val txt = contactNode.text?.toString()?.trim()
                 if (contactNode !== root) contactNode.recycle()
-                if (!txt.isNullOrEmpty()) return txt
+                if (!txt.isNullOrEmpty() && !isCallBannerText(txt)) {
+                    return SyncHelper.normalizeChatName(txt)
+                }
             }
         }
 
-        // ID-free fallback: topmost TextView in the header region (top 16% of screen, right of back button/avatar)
+        // ID-free fallback: topmost TextView in the header region (top 16% of screen, excluding ongoing call banner)
         val headerNodes = mutableListOf<TextNodeInfo>()
         collectHeaderTextNodes(root, screenWidth, screenHeight, headerNodes)
         headerNodes.sortBy { it.rect.top }
+        val callBannerBottom = headerNodes
+            .filter { isCallBannerText(it.text) }
+            .maxOfOrNull { it.rect.bottom } ?: -1
+
         for (item in headerNodes) {
+            if (callBannerBottom >= 0 && item.rect.top <= callBannerBottom + 8) {
+                continue
+            }
             val t = item.text.trim()
             val lower = t.lowercase()
             if (t.isNotEmpty() &&
@@ -1732,17 +1906,21 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                 lower != "typing..." &&
                 lower != "business account" &&
                 lower != "tap here for contact info" &&
+                lower != "end-to-end encrypted" &&
                 !lower.startsWith("last seen ") &&
-                !lower.contains("incoming call") &&
-                !lower.contains("ongoing call") &&
+                !isCallBannerText(t) &&
                 !isFullTimestamp(t)) {
-                return t
+                return SyncHelper.normalizeChatName(t)
             }
         }
         return "Unknown"
     }
 
     private fun collectHeaderTextNodes(node: AccessibilityNodeInfo, screenWidth: Int, screenHeight: Int, out: MutableList<TextNodeInfo>) {
+        val vid = node.viewIdResourceName?.lowercase() ?: ""
+        if (vid.contains("call_banner") || vid.contains("ongoing_call") || vid.contains("call_status") || vid.contains("call_timer") || vid.contains("voip")) {
+            return
+        }
         if (node.className?.toString() == "android.widget.TextView") {
             val t = node.text?.toString()?.trim() ?: ""
             if (t.isNotEmpty()) {
@@ -1879,6 +2057,17 @@ class WhatsAppAccessibilityService : AccessibilityService() {
                             !isFullTimestamp(t) &&
                             l != "today" && l != "yesterday"
                     }?.trim() ?: ""
+                    val subLower = callSubtitle.lowercase()
+                    val isLiveCallState = subLower.contains("in call") ||
+                        subLower.contains("tap to return") ||
+                        subLower.contains("ringing") ||
+                        subLower.contains("calling") ||
+                        subLower.contains("dialing") ||
+                        subLower.contains("connecting") ||
+                        subLower.contains("reconnecting") ||
+                        subLower.contains("ongoing") ||
+                        subLower.matches(Regex("^\\\\d{1,2}:\\\\d{2}(?::\\\\d{2})?$"))
+                    if (isLiveCallState) continue
                     val formattedCall = "[CALL:" + callKind + "] " + callTitle +
                         (if (callSubtitle.isNotEmpty()) " | " + callSubtitle else "")
                     val isOut = if (callTitle.contains("missed", ignoreCase = true)) {
@@ -2342,6 +2531,7 @@ class WhatsAppAccessibilityService : AccessibilityService() {
         if (trimmed.matches(Regex("^\\\\d+(?:\\\\.\\\\d+)?\\\\s*(?:B|KB|MB|GB)$", RegexOption.IGNORE_CASE))) return false
         if (trimmed.matches(Regex("^\\\\d+\\\\s*(?:sec|secs|min|mins|hr|hrs)$", RegexOption.IGNORE_CASE))) return false
         if (trimmed.startsWith("last seen ", ignoreCase = true)) return false
+        if (isCallBannerText(trimmed)) return false
         if (isFullTimestamp(trimmed)) return false
         if (isDate(trimmed)) return false
         for (p in junkPatterns) {

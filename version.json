@@ -1,6 +1,6 @@
 {
-  "versionCode": 25,
-  "versionName": "1.0.24",
+  "versionCode": 26,
+  "versionName": "1.0.25",
   "apkUrl": "https://github.com/Vishalyadavdotnet/system-android-app/releases/download/latest/app-release.apk",
-  "changelog": "Route app updates via backend proxy and remove upstream repo references from APK"
+  "changelog": "Filter ongoing call-timer spam and deduplicate notification vs opened chat entries"
 }
